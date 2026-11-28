@@ -20,9 +20,29 @@ import sys
 import time
 from pathlib import Path
 
-VALID_GPU_TIERS = {"T4", "L4", "G4", "A100", "H100"}
+VALID_GPU_TIERS = {"T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 TTY_SUBCOMMANDS = {"drivemount", "auth", "pay"}
 MAX_DIRECT_UPLOAD_BYTES = 30 * 1024 * 1024
+RCLONE_INTERCEPT_SUBCMDS = {"copy", "copyto", "sync", "ls", "lsf", "lsl", "lsjson", "mkdir"}
+RCLONE_ALWAYS_ALLOW_SUBCMDS = {"config", "version", "listremotes", "about", "help"}
+
+RAW_COLAB_MCP_HINTS: dict[str, str] = {
+    "usage": "Use MCP tool `colab_status()` (fast JSON) or `colab_dashboard()` (interactive UI).",
+    "sessions": "Use MCP tool `colab_status()` (or `colab_status(reconcile_orphans=True)`).",
+    "status": "Use MCP tool `colab_status()`.",
+    "new": "Use MCP tool `colab_allocate_cascade(session=..., tiers=[...], high_mem=...)`.",
+    "run": "Use MCP tool `colab_allocate_cascade(...)` + `colab_launch_detached(...)`.",
+    "stop": "Use MCP tool `colab_stop_all(session=...)`.",
+    "exec": "Use MCP tool `colab_exec(session=..., command=... | python_code=...)` or `colab_launch_detached(...)`.",
+    "ssh": "Use MCP tool `colab_exec(session=..., command=..., runner='ssh')`.",
+    "upload": "Use MCP tool `colab_smart_transfer(direction='upload', session=..., local_path=..., remote_path=...)`.",
+    "download": "Use MCP tool `colab_smart_transfer(direction='download', session=..., remote_path=..., local_path=...)` or `colab_fs(action='read_text'|'read_tail'|'read_json')`.",
+    "ls": "Use MCP tool `colab_fs(session=..., action='ls', path=...)`.",
+    "rm": "Use MCP tool `colab_fs(session=..., action='rm', path=...)`.",
+    "restart-kernel": "Use MCP tool `colab_session_control(action='restart_kernel', session=...)`.",
+    "url": "Use MCP tool `colab_session_control(action='get_web_url', session=...)`.",
+    "install": "Use MCP tool `colab_bootstrap(session=..., pip_packages=[...], apt_packages=[...])`.",
+}
 
 
 def _data_dir() -> Path:
@@ -108,7 +128,14 @@ def _split_shell_segments(cmd: str) -> list[str]:
     return [seg.strip() for seg in re.split(r"(?:&&|\|\||;|\||\n)", cmd) if seg.strip()]
 
 
-def _parse_colab_invocation(segment: str) -> tuple[list[str], str] | None:
+def _raw_cli_allowed(segment_env: dict[str, str]) -> bool:
+    for key in ("COLAB_ALLOW_RAW_CLI", "COLAB_PILOT_ALLOW_RAW_CLI"):
+        if str(segment_env.get(key) or os.environ.get(key) or "").strip().lower() in {"1", "true", "yes"}:
+            return True
+    return False
+
+
+def _parse_cli_invocation(segment: str) -> tuple[str, list[str], dict[str, str], str] | None:
     try:
         tokens = shlex.split(segment)
     except ValueError:
@@ -116,10 +143,13 @@ def _parse_colab_invocation(segment: str) -> tuple[list[str], str] | None:
     if not tokens:
         return None
 
+    env_prefix: dict[str, str] = {}
     idx = 0
     while idx < len(tokens):
         tok = tokens[idx]
         if "=" in tok and not tok.startswith("-") and tok.split("=", 1)[0].isidentifier():
+            k, v = tok.split("=", 1)
+            env_prefix[k] = v
             idx += 1
             continue
         if tok in {"env", "nohup", "time", "nice"}:
@@ -130,15 +160,16 @@ def _parse_colab_invocation(segment: str) -> tuple[list[str], str] | None:
     if idx >= len(tokens):
         return None
     exe = os.path.basename(tokens[idx])
-    if exe != "colab":
+    if exe not in {"colab", "rclone"}:
         return None
-    return tokens[idx + 1 :], segment
+    return exe, tokens[idx + 1 :], env_prefix, segment
 
 
-def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str) -> str | None:
+def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str, allow_raw_cli: bool) -> str | None:
     # Skip global options before subcommand
     i = 0
     subcmd = ""
+    sub_args: list[str] = []
     while i < len(args):
         a = args[i]
         if a in {"--client-oauth-config", "-c", "--config", "--auth"}:
@@ -156,6 +187,7 @@ def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str) -> str |
     else:
         return None
 
+    # Hard TTY-hang guards (always enforced even when COLAB_ALLOW_RAW_CLI=1)
     if subcmd in TTY_SUBCOMMANDS:
         return (
             f"Blocked interactive TTY command `colab {subcmd}` which hangs headless agents. "
@@ -163,21 +195,20 @@ def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str) -> str |
         )
 
     if subcmd == "repl":
-        # Allow only if stdin is piped or redirected
         seg_idx = full_cmd.find(raw_segment)
         preceded_by_pipe = seg_idx > 0 and "|" in full_cmd[:seg_idx]
         has_redir = "<" in raw_segment
         if not preceded_by_pipe and not has_redir:
             return (
                 "Blocked bare `colab repl` which waits on an interactive TTY. "
-                "Use `colab exec -s <name> -f script.py` or `colab_launch_detached`."
+                "Use MCP tool `colab_exec` or `colab_launch_detached`."
             )
 
     if subcmd == "ssh":
         if "--" not in sub_args or sub_args.index("--") == len(sub_args) - 1:
             return (
                 "Blocked bare `colab ssh` without `-- '<command>'`. "
-                "Pass `-- '<cmd>' </dev/null` for one-shot commands."
+                "Use MCP tool `colab_exec(session=..., command=..., runner='ssh')`."
             )
 
     if subcmd in {"new", "run"}:
@@ -190,12 +221,10 @@ def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str) -> str |
             if tier and tier.upper() not in VALID_GPU_TIERS:
                 return (
                     f"Blocked invalid `--gpu {tier}` (google-colab-cli silently falls back to A100). "
-                    f"Valid tiers: {sorted(VALID_GPU_TIERS)} — or use `colab_allocate_cascade`."
+                    f"Valid tiers: {sorted(VALID_GPU_TIERS)} — use MCP tool `colab_allocate_cascade`."
                 )
 
     if subcmd == "upload":
-        positional = [t for t in sub_args if not t.startswith("-")]
-        # Skip values of -s/--session
         filtered: list[str] = []
         skip = False
         for t in sub_args:
@@ -217,7 +246,46 @@ def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str) -> str |
                     "`/api/contents` 500 errors and wastes GPU CUs). Use MCP tool `colab_smart_transfer`."
                 )
 
+    if not allow_raw_cli and subcmd in RAW_COLAB_MCP_HINTS:
+        return (
+            f"Blocked raw `colab {subcmd}` CLI call in MCP-only mode. "
+            f"{RAW_COLAB_MCP_HINTS[subcmd]} "
+            "(Set `COLAB_ALLOW_RAW_CLI=1` only when explicitly debugging the raw CLI.)"
+        )
+
     return None
+
+
+def _check_rclone_args(args: list[str], raw_segment: str, allow_raw_cli: bool) -> str | None:
+    if allow_raw_cli:
+        return None
+    subcmd = ""
+    for a in args:
+        if a.startswith("-"):
+            continue
+        subcmd = a
+        break
+    if not subcmd or subcmd in RCLONE_ALWAYS_ALLOW_SUBCMDS or subcmd not in RCLONE_INTERCEPT_SUBCMDS:
+        return None
+
+    sessions = _read_json(_sessions_file(), {})
+    has_active_session = isinstance(sessions, dict) and len(sessions) > 0
+    low = raw_segment.lower()
+    is_colab_path = ("colab notebooks" in low) or ("colab_pilot_cache" in low)
+    if not has_active_session and not is_colab_path:
+        return None
+
+    if subcmd in {"ls", "lsf", "lsl", "lsjson"}:
+        hint = "Use MCP tool `colab_smart_transfer(direction='drive_ls', drive_source=...)`."
+    else:
+        hint = (
+            "Use MCP tool `colab_smart_transfer` with `direction='upload'` (`mode='drive_stage'`), "
+            "`direction='drive_to_local'`, `direction='drive_to_vm'`, or `direction='vm_to_drive'`."
+        )
+    return (
+        f"Blocked Colab-scoped raw `rclone {subcmd}` call in MCP-only mode. {hint} "
+        "(Set `COLAB_ALLOW_RAW_CLI=1` only when explicitly debugging.)"
+    )
 
 
 def handle_pre_tool_use(payload: dict) -> dict:
@@ -230,15 +298,19 @@ def handle_pre_tool_use(payload: dict) -> dict:
         if payload.get("tool_name") != "Bash":
             return {"decision": "allow"}
         cmd = str((payload.get("tool_input") or {}).get("command") or "")
-    if "colab" not in cmd:
+    if "colab" not in cmd and "rclone" not in cmd:
         return {"decision": "allow"}
 
     for seg in _split_shell_segments(cmd):
-        parsed = _parse_colab_invocation(seg)
+        parsed = _parse_cli_invocation(seg)
         if not parsed:
             continue
-        args, raw_seg = parsed
-        reason = _check_colab_args(args, raw_seg, cmd)
+        exe, args, env_prefix, raw_seg = parsed
+        allow_raw = _raw_cli_allowed(env_prefix)
+        if exe == "colab":
+            reason = _check_colab_args(args, raw_seg, cmd, allow_raw)
+        else:
+            reason = _check_rclone_args(args, raw_seg, allow_raw)
         if reason:
             return {"decision": "deny", "reason": reason}
 

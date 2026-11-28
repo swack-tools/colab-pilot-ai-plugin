@@ -86,12 +86,25 @@ class ColabPilotTests(unittest.TestCase):
         self.env["PYTHONDONTWRITEBYTECODE"] = "1"
 
     def tearDown(self) -> None:
-        ka_file = self.data_dir / "keepalive_daemon.json"
-        if ka_file.is_file():
+        for fname in ("keepalive_daemon.json", "watch_jobs.json", "shard_jobs.json"):
+            p = self.data_dir / fname
+            if not p.is_file():
+                continue
             try:
-                pid = int((json.loads(ka_file.read_text(encoding="utf-8")) or {}).get("pid") or 0)
-                if pid > 0:
-                    os.kill(pid, 15)
+                raw = json.loads(p.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    pids = []
+                    if isinstance(raw.get("pid"), int):
+                        pids.append(raw["pid"])
+                    for v in raw.values():
+                        if isinstance(v, dict) and isinstance(v.get("pid"), int):
+                            pids.append(v["pid"])
+                    for pid in pids:
+                        if pid > 0:
+                            try:
+                                os.kill(pid, 15)
+                            except OSError:
+                                pass
             except Exception:
                 pass
         self.tmp.cleanup()
@@ -129,15 +142,38 @@ class ColabPilotTests(unittest.TestCase):
         )
         self.assertEqual(out.get("decision"), "deny")
 
+        # Raw colab CLI subcommands are denied by default in v1.5.0 with MCP tool hints
         for cmd in (
             "colab usage",
+            "colab sessions",
+            "colab ls -s vm1 /content",
             "colab ssh -s vm1 -- 'nvidia-smi' </dev/null",
+            "colab new -s vm1 --gpu A100 --high-mem",
+            "rclone copy /tmp/a.tar 'gdrive_root:Colab Notebooks/cache/'",
+        ):
+            out = self._run_hook("pre-tool-use", {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
+            self.assertEqual(out.get("decision"), "deny", f"Expected deny for {cmd!r}")
+            self.assertIn("colab_", out.get("reason", ""))
+
+        # Explicit escape hatch COLAB_ALLOW_RAW_CLI=1 allows non-TTY raw CLI, while TTY hangs stay blocked
+        for cmd in (
+            "COLAB_ALLOW_RAW_CLI=1 colab usage",
+            "COLAB_ALLOW_RAW_CLI=1 colab ssh -s vm1 -- 'nvidia-smi' </dev/null",
+            "COLAB_ALLOW_RAW_CLI=1 colab new -s vm1 --gpu A100 --high-mem",
             "echo 'colab drivemount'",
             "echo 'x' | colab repl -s vm1",
-            "colab new -s vm1 --gpu A100 --high-mem",
+            "rclone version",
+            "rclone copy /tmp/photos s3:personal-backup/",
         ):
             out = self._run_hook("pre-tool-use", {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
             self.assertEqual(out.get("decision"), "allow", f"Expected allow for {cmd!r}")
+
+        # TTY hangs stay denied even with COLAB_ALLOW_RAW_CLI=1
+        out_tty = self._run_hook(
+            "pre-tool-use",
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "COLAB_ALLOW_RAW_CLI=1 colab drivemount -s vm1"}}},
+        )
+        self.assertEqual(out_tty.get("decision"), "deny")
 
     def test_session_start_and_stop_cu_guardrail(self) -> None:
         # Empty sessions -> silent
@@ -186,7 +222,7 @@ class ColabPilotTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
 
-        self.assertEqual(len(by_id[2]["result"]["tools"]), 11)
+        self.assertEqual(len(by_id[2]["result"]["tools"]), 17)
         self.assertEqual(by_id[3]["result"]["contents"][0]["mimeType"], "text/html;profile=mcp-app")
         dash = by_id[4]["result"]["structuredContent"]
         self.assertEqual(dash["usage"]["balance"], 5163.47)
@@ -291,7 +327,7 @@ class ColabPilotTests(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual((d1 / "SHA256SUMS").read_text(), (d2 / "SHA256SUMS").read_text())
         self.assertLess((PLUGIN_DIR / "assets" / "dashboard.html").stat().st_size, 256 * 1024)
-        for zname in ("colab-pilot-1.4.0.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
+        for zname in ("colab-pilot-1.5.0.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
             with zipfile.ZipFile(d1 / zname) as zf:
                 self.assertIn(".mcp.json", zf.namelist(), f".mcp.json missing in {zname}")
 
@@ -387,7 +423,8 @@ class ColabPilotTests(unittest.TestCase):
 
     def test_allocate_cascade_wall_clock_budget_and_400_fast_skip(self) -> None:
         mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
-        self.assertLessEqual(mcp.MAX_CASCADE_BUDGET_SEC, 145.0)
+        self.assertLessEqual(mcp.MAX_SYNC_CASCADE_WAIT_SEC, 150.0)
+        self.assertLessEqual(mcp.MAX_CASCADE_BUDGET_SEC, 240.0)
         self.assertLessEqual(mcp.DEFAULT_CASCADE_TIER_TIMEOUT_SEC, 45.0)
 
         fake_colab = self.tmp_path / "cascade_colab"
@@ -716,9 +753,13 @@ elif cmd == "sessions":
             )
             self.assertEqual(res.returncode, 0, f"{mode}: {res.stderr}")
             by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.4.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.5.0")
             tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
+            self.assertEqual(len(tool_names), 17)
             self.assertIn("colab_dashboard", tool_names)
+            self.assertIn("colab_fs", tool_names)
+            self.assertIn("colab_status", tool_names)
+            self.assertIn("colab_bootstrap", tool_names)
             self.assertIn("colab_exec", tool_names)
 
     def test_launch_detached_inline_script_remote_script_cwd_log_and_warm_chain(self) -> None:
@@ -890,7 +931,7 @@ if args and args[0] == "exec":
     body = sys.stdin.read()
     if "GLOB_JSON:" in body:
         print('GLOB_JSON:["/content/out/a.pt", "/content/out/b.pt"]')
-    elif "DRIVE_PULL_JSON:" in body:
+    elif "REMOTE_XFER_LAUNCHED:" in body or "DRIVE_PULL_JSON:" in body:
         print('DRIVE_PULL_JSON:{{"files": 2, "extracted": ["/content/work/bundle.tar"]}}')
     else:
         print("OK")
@@ -1025,6 +1066,388 @@ elif args and args[0] == "exec":
             self.assertIn("[test-vm]", text)
             self.assertIn("A100", text)
             self.assertIn("CPU 18.2%", text)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_v15_strict_schema_rejects_unknown_args_loudly(self) -> None:
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        self.assertEqual(len(mcp.TOOLS), 17)
+        for t in mcp.TOOLS:
+            self.assertIs(t["inputSchema"].get("additionalProperties"), False, f"{t['name']} missing additionalProperties:false")
+        # Verify colab_launch_detached no longer requires script_path
+        ld_schema = next(t["inputSchema"] for t in mcp.TOOLS if t["name"] == "colab_launch_detached")
+        self.assertEqual(ld_schema.get("required"), ["session"])
+
+        # Calling colab_allocate_cascade with unknown arg `gpu_cascade` must fail loudly naming tiers/prefer_gpus
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "colab_allocate_cascade", "arguments": {"session": "vm1", "gpu_cascade": ["A100"]}},
+            },
+        ]
+        res = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "colab_mcp_server.py"), "--data-dir", str(self.data_dir)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
+        err_res = by_id[2]["result"]
+        self.assertTrue(err_res.get("isError"))
+        err_txt = err_res["content"][0]["text"]
+        self.assertIn("gpu_cascade", err_txt)
+        self.assertIn("tiers", err_txt)
+        self.assertIn("prefer_gpus", err_txt)
+
+    def test_v15_colab_fs_rest_operations_zero_websocket(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        deleted_paths: list[str] = []
+        created_dirs: list[str] = []
+
+        class ContentsHandler(BaseHTTPRequestHandler):
+            def log_message(self, fmt, *args):
+                return
+
+            def do_GET(self):
+                p = self.path.split("?", 1)[0]
+                if p in ("/api/contents/", "/api/contents/out"):
+                    body = {
+                        "name": "out",
+                        "path": "out",
+                        "type": "directory",
+                        "content": [
+                            {"name": "metrics.json", "path": "out/metrics.json", "type": "file", "size": 24, "last_modified": "2026-11-28T00:00:00Z"},
+                            {"name": "train.log", "path": "out/train.log", "type": "file", "size": 40, "last_modified": "2026-11-28T00:00:00Z"},
+                        ],
+                    }
+                elif p == "/api/contents/out/metrics.json":
+                    body = {"name": "metrics.json", "path": "out/metrics.json", "type": "file", "format": "text", "size": 24, "content": '{"psnr": 42.5, "ok": true}'}
+                elif p == "/api/contents/out/train.log":
+                    body = {"name": "train.log", "path": "out/train.log", "type": "file", "format": "text", "size": 40, "content": "line1\nline2\nline3\nline4\n"}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps(body).encode("utf-8"))
+
+            def do_PUT(self):
+                created_dirs.append(self.path.split("?", 1)[0])
+                self.send_response(201)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(json.dumps({"name": "newdir", "type": "directory"}).encode("utf-8"))
+
+            def do_DELETE(self):
+                deleted_paths.append(self.path.split("?", 1)[0])
+                self.send_response(204)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), ContentsHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
+        sess_file.parent.mkdir(parents=True, exist_ok=True)
+        sess_file.write_text(
+            json.dumps({"rest-vm": {"name": "rest-vm", "endpoint": "ep-r", "url": f"http://127.0.0.1:{srv.server_address[1]}", "token": "tok-r"}}),
+            encoding="utf-8",
+        )
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = "/nonexistent/colab"
+        try:
+            ls_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "ls", "path": "/content/out"})["structuredContent"]
+            self.assertEqual(ls_res["transport"], "rest")
+            self.assertEqual(ls_res["count"], 2)
+
+            st_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "stat", "path": "/content/out/metrics.json"})["structuredContent"]
+            self.assertEqual(st_res["transport"], "rest")
+            self.assertEqual(st_res["size"], 24)
+
+            js_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "read_json", "path": "/content/out/metrics.json"})["structuredContent"]
+            self.assertEqual(js_res["data"]["psnr"], 42.5)
+
+            tl_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "read_tail", "path": "/content/out/train.log", "tail_lines": 2})["structuredContent"]
+            self.assertEqual(tl_res["lines"], ["line3", "line4"])
+
+            gl_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "glob", "pattern": "/content/out/*.json"})["structuredContent"]
+            self.assertEqual(gl_res["matches"], ["/content/out/metrics.json"])
+
+            mk_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "mkdir", "path": "/content/newdir"})["structuredContent"]
+            self.assertTrue(mk_res["ok"])
+            self.assertIn("/api/contents/newdir", created_dirs)
+
+            rm_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "rm", "path": "/content/out/train.log"})["structuredContent"]
+            self.assertTrue(rm_res["deleted"])
+            self.assertIn("/api/contents/out/train.log", deleted_paths)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_v15_mount_rclone_fusermount3_and_ws_drop_ssh_failover(self) -> None:
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        rclone_conf = self.home_dir / ".config" / "rclone" / "colab_gdrive_root.conf"
+        rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+        rclone_conf.write_text("[gdrive_root]\ntype = drive\n", encoding="utf-8")
+
+        calls_log = self.tmp_path / "failover_calls.log"
+        captured_code = self.tmp_path / "captured_mount.py"
+        fake_colab = self.tmp_path / "failover_colab"
+        fake_colab.write_text(
+            f"""#!/usr/bin/env python3
+import base64, sys
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a") as f:
+    f.write(" ".join(args[:3]) + "\\n")
+if args and args[0] == "exec":
+    body = sys.stdin.read()
+    open({str(captured_code)!r}, "w").write(body)
+    sys.stderr.write("RuntimeError: Connection was lost.\\n")
+    sys.exit(1)
+elif args and args[0] == "ssh":
+    print("RCLONE_OK:3 roots")
+    sys.exit(0)
+""",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = str(fake_colab)
+        try:
+            res = mcp.tool_colab_mount_rclone(self.data_dir, {"session": "vm-f3"})["structuredContent"]
+            self.assertEqual(res["mode"], "config_only")
+            self.assertEqual(res["runner_used"], "ssh_failover")
+            src = captured_code.read_text(encoding="utf-8")
+            self.assertIn("fusermount3", src)
+            self.assertIn("/content/rclone.conf", src)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_v15_wrapper_setup_commands_tail_txt_and_drive_poll_fallback(self) -> None:
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        wrapper_path = self.tmp_path / "_wrapper.py"
+        wrapper_path.write_text(mcp.build_detached_wrapper_source(), encoding="utf-8")
+        job_dir = self.tmp_path / "job_tail"
+        job_dir.mkdir()
+        script = self.tmp_path / "hello.py"
+        script.write_text("print('step 1\\rstep 2\\nDONE: ok')\n", encoding="utf-8")
+
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-B",
+                str(wrapper_path),
+                str(job_dir),
+                str(script),
+                "[]",
+                "job-tail-1",
+                "",
+                "",
+                "[]",
+                "",
+                "",
+                "15",
+                json.dumps(["echo setup-step-ok"]),
+                "python",
+                "",
+            ],
+            capture_output=True,
+            text=True,
+            env=self.env,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertTrue((job_dir / "tail.txt").is_file())
+        tail_txt = (job_dir / "tail.txt").read_text(encoding="utf-8")
+        self.assertIn("setup-step-ok", tail_txt)
+        self.assertIn("DONE: ok", tail_txt)
+
+        # Now test post-teardown Drive fallback in colab_poll_job when VM is unreachable
+        rclone_conf = self.home_dir / ".config" / "rclone" / "colab_gdrive_root.conf"
+        rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+        rclone_conf.write_text("[gdrive_root]\ntype = drive\n", encoding="utf-8")
+        fake_bin = self.tmp_path / "fb_rclone_bin"
+        fake_bin.mkdir()
+        (fake_bin / "rclone").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "if sys.argv[1] == 'cat' and sys.argv[2].endswith('status.json'):\n"
+            "    print(json.dumps({'job_id': 'job-dead', 'state': 'completed', 'exit_code': 0}))\n"
+            "elif sys.argv[1] == 'cat' and sys.argv[2].endswith('tail.txt'):\n"
+            "    print('final epoch done\\nDONE: ok')\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "rclone").chmod(0o755)
+        dead_colab = self.tmp_path / "dead_colab"
+        dead_colab.write_text("#!/usr/bin/env python3\nimport sys\nsys.exit(1)\n", encoding="utf-8")
+        dead_colab.chmod(0o755)
+        mcp._write_json(
+            self.data_dir / "detached_jobs.json",
+            {"job-dead": {"job_id": "job-dead", "session": "stopped-vm", "state": "running", "drive_sync_dest": "gdrive_root:runs/r1"}},
+        )
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN", "PATH")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = str(dead_colab)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+        try:
+            polled = mcp.tool_colab_poll_job(self.data_dir, {"job_id": "job-dead"})["structuredContent"]
+            self.assertEqual(polled["source"], "drive_fallback")
+            self.assertEqual(polled["state"], "completed")
+            self.assertIn("DONE: ok", polled["tail_line"])
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_v15_status_drive_hub_bootstrap_watch_shard_session_control_and_async_cascade(self) -> None:
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        mcp._invalidate_status_cache()
+        rclone_conf = self.home_dir / ".config" / "rclone" / "colab_gdrive_root.conf"
+        rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+        rclone_conf.write_text("[gdrive_root]\ntype = drive\n", encoding="utf-8")
+
+        fake_bin = self.tmp_path / "v15_bin"
+        fake_bin.mkdir()
+        (fake_bin / "rclone").write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "from pathlib import Path\n"
+            "sub = sys.argv[1]\n"
+            "if sub == 'lsjson':\n"
+            "    print(json.dumps([{'Path': 'score.json', 'Name': 'score.json', 'Size': 42, 'ModTime': '2026-11-28T00:00:00Z', 'IsDir': False}]))\n"
+            "elif sub == 'copyto':\n"
+            "    dst = Path(sys.argv[3]); dst.parent.mkdir(parents=True, exist_ok=True); dst.write_text('{\"ok\":true}')\n"
+            "else:\n"
+            "    print('ok')\n",
+            encoding="utf-8",
+        )
+        (fake_bin / "rclone").chmod(0o755)
+
+        calls_log = self.tmp_path / "v15_colab.log"
+        fake_colab = self.tmp_path / "v15_colab"
+        fake_colab.write_text(
+            f"""#!/usr/bin/env python3
+import json, sys, time
+args = sys.argv[1:]
+with open({str(calls_log)!r}, "a") as f:
+    f.write(" ".join(args[:3]) + "\\n")
+cmd = args[0] if args else ""
+if cmd == "usage":
+    print("Current balance: 4200.00 compute units\\nUsage rate: 6.73/hr\\nActive assignments: 1")
+elif cmd == "sessions":
+    print("[?] ep-orphan1 | Hardware: L4 | Shape: Standard | Variant: GPU")
+elif cmd == "restart-kernel":
+    print("Kernel restarted")
+elif cmd == "new":
+    time.sleep(0.4)
+    print("Assigned")
+elif cmd == "exec":
+    body = sys.stdin.read()
+    if "PROBE_JSON:" in body:
+        print('PROBE_JSON:' + json.dumps({{"gpu_name": "L4", "vram_gb": 24.0, "bf16_supported": True}}))
+    elif "BOOTSTRAP_JSON:" in body:
+        print('BOOTSTRAP_JSON:' + json.dumps({{"ok": True, "verified_bins": {{"rclone": True}}, "missing_bins": []}}))
+    elif "DETACHED_PID:" in body:
+        print("DETACHED_PID:4321")
+    elif "REMOTE_XFER_LAUNCHED:" in body:
+        print('VM_TO_DRIVE_JSON:' + json.dumps({{"files": 1, "bytes": 128}}))
+    else:
+        print("OK")
+else:
+    print("OK")
+""",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN", "PATH")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = str(fake_colab)
+        os.environ["PATH"] = f"{fake_bin}:{os.environ.get('PATH', '')}"
+        try:
+            # 1. colab_status + orphan adoption + shared cache
+            st1 = mcp.tool_colab_status(self.data_dir, {"reconcile_orphans": True, "adopt_orphan_as": "adopted-l4"})["structuredContent"]
+            self.assertEqual(st1["balance"], 4200.0)
+            self.assertEqual(st1["reconciled"]["adopted"]["endpoint"], "ep-orphan1")
+
+            # 2. colab_session_control (get_web_url + restart_kernel)
+            url_res = mcp.tool_colab_session_control(self.data_dir, {"action": "get_web_url", "session": "adopted-l4"})["structuredContent"]
+            self.assertIn("ep-orphan1", url_res["web_url"])
+            rk_res = mcp.tool_colab_session_control(self.data_dir, {"action": "restart_kernel", "session": "adopted-l4"})["structuredContent"]
+            self.assertTrue(rk_res["ok"])
+
+            # 3. colab_smart_transfer: drive_ls, drive_to_local, vm_to_drive, code_bundle
+            ls_d = mcp.tool_colab_smart_transfer(self.data_dir, {"direction": "drive_ls", "drive_source": "gdrive_root:runs"})["structuredContent"]
+            self.assertEqual(ls_d["count"], 1)
+            local_score = self.tmp_path / "pulled" / "score.json"
+            d2l = mcp.tool_colab_smart_transfer(self.data_dir, {"direction": "drive_to_local", "drive_source": "gdrive_root:runs/score.json", "local_path": str(local_score)})["structuredContent"]
+            self.assertEqual(d2l["state"], "completed")
+            self.assertTrue(local_score.is_file())
+            v2d = mcp.tool_colab_smart_transfer(self.data_dir, {"direction": "vm_to_drive", "session": "adopted-l4", "remote_path": "/content/out", "drive_dest": "gdrive_root:out"})["structuredContent"]
+            self.assertEqual(v2d["state"], "completed")
+            pkg_file = self.tmp_path / "mod_ok.py"
+            pkg_file.write_text("x = 1\n", encoding="utf-8")
+            cb = mcp.tool_colab_smart_transfer(self.data_dir, {"direction": "upload", "mode": "code_bundle", "paths": [str(pkg_file)], "sessions": ["adopted-l4"], "remote_path": "/content/work"})["structuredContent"]
+            self.assertEqual(cb["py_compiled"], 1)
+            self.assertEqual(cb["packed_files"], 1)
+
+            # 4. colab_bootstrap (sync mode)
+            boot = mcp.tool_colab_bootstrap(self.data_dir, {"session": "adopted-l4", "verify_bins": ["rclone"], "detached": False})["structuredContent"]
+            self.assertTrue(boot["ok"])
+
+            # 5. colab_watch (start / status / stop)
+            wlog = self.tmp_path / "w.log"
+            wlog.write_text("epoch 1\n", encoding="utf-8")
+            ws = mcp.tool_colab_watch(self.data_dir, {"action": "start", "log_path": str(wlog), "poll_sec": 0.5})["structuredContent"]
+            self.assertEqual(ws["state"], "running")
+            wst = mcp.tool_colab_watch(self.data_dir, {"action": "status", "watch_id": ws["watch_id"]})["structuredContent"]
+            self.assertEqual(wst["watch_id"], ws["watch_id"])
+            mcp.tool_colab_watch(self.data_dir, {"action": "stop", "watch_id": ws["watch_id"]})
+
+            # 6. colab_shard_run (start / status / stop)
+            sh_res = mcp.tool_colab_shard_run(self.data_dir, {"action": "start", "script_path": str(pkg_file), "workers": 1})["structuredContent"]
+            self.assertEqual(sh_res["state"], "running")
+            mcp.tool_colab_shard_run(self.data_dir, {"action": "stop", "shard_job_id": sh_res["shard_job_id"]})
+
+            # 7. colab_allocate_cascade async_allocate=True + colab_poll_job
+            alloc_pending = mcp.tool_colab_allocate_cascade(self.data_dir, {"session": "async-vm", "tiers": ["L4"], "async_allocate": True})["structuredContent"]
+            self.assertEqual(alloc_pending["state"], "allocating")
+            self.assertTrue(alloc_pending["async"])
+            deadline = time.monotonic() + 5.0
+            final_alloc = alloc_pending
+            while time.monotonic() < deadline:
+                final_alloc = mcp.tool_colab_poll_job(self.data_dir, {"job_id": alloc_pending["job_id"]})["structuredContent"]
+                if final_alloc.get("state") == "completed":
+                    break
+                time.sleep(0.1)
+            self.assertEqual(final_alloc.get("state"), "completed")
+            self.assertEqual(final_alloc.get("assigned_tier"), "L4")
         finally:
             for k, v in old_env.items():
                 if v is None:

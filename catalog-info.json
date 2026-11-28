@@ -97,7 +97,7 @@
       "prerequisites": [
         "Install Colab Pilot with Python 3.9 or later and the colab command-line tool."
       ],
-      "expected_behavior": "Start the local stdio pilot MCP server and expose all 11 Colab orchestration tools.",
+      "expected_behavior": "Start the local stdio pilot MCP server and expose all 17 Colab orchestration tools.",
       "sources": [
         {
           "path": "docs/reference.md",
@@ -289,6 +289,114 @@
       "evidence": "documented"
     },
     {
+      "id": "tool-colab-status",
+      "capability_refs": ["mcp_tool:colab_status"],
+      "title": "Check lightweight Colab status",
+      "input_or_trigger": "Check active Colab sessions, orphans, and Compute Unit balance without opening the dashboard.",
+      "platform": "claude-code",
+      "prerequisites": ["Authenticate the colab command-line tool."],
+      "expected_behavior": "Return text-only Compute Unit balance, active sessions, orphan reconciliation status, and tracked background jobs.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
+      "id": "tool-colab-fs",
+      "capability_refs": ["mcp_tool:colab_fs"],
+      "title": "Inspect remote VM files over REST",
+      "input_or_trigger": "List files under /content/out and read metrics.json on session train-v10.",
+      "platform": "codex",
+      "prerequisites": ["Have an active Colab session."],
+      "expected_behavior": "Use HTTP REST to list directories, stat paths, tail logs, or parse JSON files without opening a WebSocket.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
+      "id": "tool-colab-bootstrap",
+      "capability_refs": ["mcp_tool:colab_bootstrap"],
+      "title": "Bootstrap a Colab VM environment",
+      "input_or_trigger": "Install ffmpeg and rclone, configure Drive access, and extract dataset.tar on session train-v10.",
+      "platform": "claude-code",
+      "prerequisites": ["Have an active Colab session and local rclone configuration."],
+      "expected_behavior": "Run an idempotent detached bootstrap job installing packages, pulling Drive archives, and verifying required binaries.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
+      "id": "tool-colab-watch",
+      "capability_refs": ["mcp_tool:colab_watch"],
+      "title": "Start a background job watchdog",
+      "input_or_trigger": "Watch detached job job-1234 and trigger the wakeup alarm when it finishes or stalls.",
+      "platform": "codex",
+      "prerequisites": ["Start a detached job or specify a Drive artifact path."],
+      "expected_behavior": "Launch a tracked background watchdog process pollable through colab_poll_job or colab_watch status.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
+      "id": "tool-colab-shard-run",
+      "capability_refs": ["mcp_tool:colab_shard_run"],
+      "title": "Run parallel Colab shard workers",
+      "input_or_trigger": "Run extract.py across 5 parallel CPU Colab shards and merge the resulting tar archives.",
+      "platform": "claude-code",
+      "prerequisites": ["Provide a shard-aware Python script."],
+      "expected_behavior": "Start an asynchronous shard orchestrator with isolated session configs, archive merge, and guaranteed VM teardown.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
+      "id": "tool-colab-session-control",
+      "capability_refs": ["mcp_tool:colab_session_control"],
+      "title": "Control Colab session lifecycle",
+      "input_or_trigger": "Restart the kernel on session train-v10 or fetch its Colab web URL.",
+      "platform": "codex",
+      "prerequisites": ["Have an active Colab session or server endpoint."],
+      "expected_behavior": "Restart the kernel over HTTP REST, return the Colab web URL, adopt an orphan endpoint, or refresh proxy tokens.",
+      "sources": [
+        {
+          "path": "docs/reference.md",
+          "format": "markdown",
+          "mode": "section",
+          "heading_path": ["MCP tools"]
+        }
+      ],
+      "evidence": "documented"
+    },
+    {
       "id": "tool-colab-wakeup-alarm",
       "capability_refs": ["mcp_tool:colab_wakeup_alarm"],
       "title": "Run wakeup alarm self-test",
@@ -406,7 +514,7 @@
   },
   "mcpServers": {
     "pilot": {
-      "description": "Local stdio MCP server providing 11 Colab orchestration tools and an interactive dashboard.",
+      "description": "Local stdio MCP server providing 17 Colab orchestration tools and an interactive dashboard.",
       "sources": [
         {
           "path": "docs/reference.md",

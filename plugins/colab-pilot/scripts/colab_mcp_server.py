@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Colab Pilot MCP Server (stdio JSON-RPC 2.0 + MCP Apps UI).
 
-Provides 11 tools for zero-waste Google Colab orchestration and serves the
+Provides 17 tools for zero-waste Google Colab orchestration and serves the
 interactive `ui://colab-pilot/dashboard.html` MCP App resource.
 """
 
@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import fnmatch
 import hashlib
 import json
 import os
+import py_compile
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -28,6 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+SERVER_VERSION = "1.5.0"
 APP_URI = "ui://colab-pilot/dashboard.html"
 VALID_TIERS = {
     "H100-highmem",
@@ -40,16 +45,23 @@ VALID_TIERS = {
     "L4",
     "T4-highmem",
     "T4",
+    "V5E1-highmem",
+    "V5E1",
+    "V6E1-highmem",
+    "V6E1",
     "NONE-highmem",
     "NONE",
 }
 RESOURCES_TTL_SEC = 8.0
+STATUS_CACHE_TTL_SEC = 8.0
 _SEND_LOCK = threading.Lock()
 _STATE_FILE_LOCK = threading.Lock()
 _ACTIVE_OPS_LOCK = threading.Lock()
 _ACTIVE_OPS: dict[str, dict[str, Any]] = {}
 _RESOURCES_CACHE_LOCK = threading.Lock()
 _RESOURCES_MEM_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_STATUS_CACHE_LOCK = threading.Lock()
+_STATUS_CACHE: dict[str, tuple[float, Any]] = {}
 
 
 def _plugin_root() -> Path:
@@ -133,39 +145,121 @@ def _session_is_kernel_busy(session: str) -> bool:
     return False
 
 
+def _invalidate_status_cache() -> None:
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE.clear()
+    with _RESOURCES_CACHE_LOCK:
+        _RESOURCES_MEM_CACHE.clear()
+
+
+def _session_has_active_detached_job(data_dir: Path | None, session: str) -> bool:
+    if not data_dir or not session:
+        return False
+    jobs = _read_json(data_dir / "detached_jobs.json", {})
+    if not isinstance(jobs, dict):
+        return False
+    return any(
+        isinstance(j, dict) and j.get("session") == session and j.get("state") in {"running", "starting"}
+        for j in jobs.values()
+    )
+
+
+def _looks_like_ws_disconnect(res: subprocess.CompletedProcess[str]) -> bool:
+    if res.returncode == 0:
+        return False
+    combined = ((res.stderr or "") + "\n" + (res.stdout or "")).lower()
+    return any(
+        needle in combined
+        for needle in (
+            "connection was lost",
+            "websocket",
+            "connection closed",
+            "broken pipe",
+            "connection reset",
+            "timed out",
+            "handshake",
+            "closed unexpectedly",
+        )
+    )
+
+
+def _run_remote_python_ssh(
+    session: str,
+    py_code: str,
+    env_dict: dict[str, str],
+    timeout: float,
+) -> subprocess.CompletedProcess[str]:
+    code_b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
+    env_b64 = base64.b64encode(json.dumps(env_dict).encode("utf-8")).decode("ascii")
+    remote_cmd = (
+        "python3 -B -u -c "
+        f"\"import base64,json,os; os.environ.update(json.loads(base64.b64decode('{env_b64}').decode())); "
+        f"exec(compile(base64.b64decode('{code_b64}').decode(), '<colab_pilot>', 'exec'))\""
+    )
+    return _run_colab(["ssh", "-s", session, "--", remote_cmd], timeout=timeout)
+
+
 def _run_remote_python(
     session: str,
     py_code: str,
     env_map: dict[str, str] | None = None,
     timeout: float = 60.0,
     prefer_ssh: bool = False,
+    data_dir: Path | None = None,
+    kernel_only: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], str]:
-    """Execute Python on a Colab VM via `colab ssh` (when busy/preferred) or `colab exec`."""
+    """Execute Python on a Colab VM with smart SSH routing and automatic WebSocket-drop failover."""
     colab_bin = _resolve_colab_bin()
     env_dict = {str(k): str(v) for k, v in (env_map or {}).items()}
-    use_ssh = prefer_ssh or _session_is_kernel_busy(session)
-    if use_ssh:
-        code_b64 = base64.b64encode(py_code.encode("utf-8")).decode("ascii")
-        env_b64 = base64.b64encode(json.dumps(env_dict).encode("utf-8")).decode("ascii")
-        remote_cmd = (
-            "python3 -B -u -c "
-            f"\"import base64,json,os; os.environ.update(json.loads(base64.b64decode('{env_b64}').decode())); "
-            f"exec(compile(base64.b64decode('{code_b64}').decode(), '<colab_pilot>', 'exec'))\""
+
+    if kernel_only:
+        env_flags: list[str] = []
+        for k, v in env_dict.items():
+            env_flags.extend(["--env", f"{k}={v}"])
+        res = subprocess.run(
+            [colab_bin, "exec", "-s", session, *env_flags],
+            input=py_code,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
-        res = _run_colab(["ssh", "-s", session, "--", remote_cmd], timeout=timeout)
-        if res.returncode == 0 or prefer_ssh:
-            return res, "ssh"
+        return res, "kernel"
+
+    use_ssh = prefer_ssh or _session_is_kernel_busy(session) or _session_has_active_detached_job(data_dir, session)
+    if use_ssh:
+        try:
+            res = _run_remote_python_ssh(session, py_code, env_dict, timeout=timeout)
+            if res.returncode == 0 or prefer_ssh:
+                return res, "ssh"
+        except subprocess.TimeoutExpired:
+            if prefer_ssh:
+                raise
         # Fall back to colab exec if ssh is unavailable on this runtime
-    env_flags: list[str] = []
+
+    env_flags = []
     for k, v in env_dict.items():
         env_flags.extend(["--env", f"{k}={v}"])
-    res = subprocess.run(
-        [colab_bin, "exec", "-s", session, *env_flags],
-        input=py_code,
-        capture_output=True,
-        text=True,
-        timeout=timeout,
-    )
+    try:
+        res = subprocess.run(
+            [colab_bin, "exec", "-s", session, *env_flags],
+            input=py_code,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        if not use_ssh:
+            ssh_res = _run_remote_python_ssh(session, py_code, env_dict, timeout=min(timeout, 45.0))
+            return ssh_res, "ssh_failover"
+        raise
+
+    if not use_ssh and _looks_like_ws_disconnect(res):
+        try:
+            ssh_res = _run_remote_python_ssh(session, py_code, env_dict, timeout=timeout)
+            if ssh_res.returncode == 0:
+                return ssh_res, "ssh_failover"
+        except Exception:
+            pass
     return res, "kernel"
 
 
@@ -417,11 +511,11 @@ def _token_looks_valid(expires_at_iso: Any) -> bool:
         return True
 
 
-def _fetch_proxy_tokens_fallback(data_dir: Path) -> dict[str, dict[str, str]]:
+def _fetch_proxy_tokens_fallback(data_dir: Path, force_refresh: bool = False) -> dict[str, dict[str, str]]:
     cache_path = data_dir / "proxy_tokens_cache.json"
     cached = _read_json(cache_path, {})
     now = time.time()
-    if isinstance(cached, dict) and (now - float(cached.get("updated_at") or 0)) < 300.0:
+    if not force_refresh and isinstance(cached, dict) and (now - float(cached.get("updated_at") or 0)) < 300.0:
         tokens = cached.get("tokens")
         if isinstance(tokens, dict):
             return tokens
@@ -436,22 +530,187 @@ def _fetch_proxy_tokens_fallback(data_dir: Path) -> dict[str, dict[str, str]]:
                 "-B",
                 "-c",
                 "import json; from colab_cli.common import state; "
-                "print(json.dumps({a.endpoint: {'url': a.runtime_proxy_info.url, 'token': a.runtime_proxy_info.token} "
+                "print(json.dumps({a.endpoint: {'url': a.runtime_proxy_info.url, 'token': a.runtime_proxy_info.token, "
+                "'token_expires_at': getattr(a.runtime_proxy_info, 'token_expires_in_seconds', None)} "
                 "for a in state.client.list_assignments() if a.runtime_proxy_info}))",
             ],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            timeout=3.5,
+            timeout=5.0,
         )
         if res.returncode == 0 and res.stdout.strip():
             tokens = json.loads(res.stdout.strip())
             if isinstance(tokens, dict):
                 _write_json(cache_path, {"updated_at": now, "tokens": tokens})
+                # Also refresh stale tokens in local sessions.json if matching endpoints exist
+                local_sessions = _read_json(_sessions_file(), {})
+                if isinstance(local_sessions, dict) and local_sessions:
+                    dirty = False
+                    for _sname, smeta in local_sessions.items():
+                        if not isinstance(smeta, dict):
+                            continue
+                        ep = str(smeta.get("endpoint") or "")
+                        if ep and ep in tokens and isinstance(tokens[ep], dict):
+                            if tokens[ep].get("url"):
+                                smeta["url"] = tokens[ep]["url"]
+                            if tokens[ep].get("token"):
+                                smeta["token"] = tokens[ep]["token"]
+                            exp_sec = tokens[ep].get("token_expires_at")
+                            if isinstance(exp_sec, (int, float)) and exp_sec > 0:
+                                smeta["token_expires_at"] = datetime.fromtimestamp(
+                                    now + float(exp_sec), tz=timezone.utc
+                                ).isoformat()
+                            dirty = True
+                    if dirty:
+                        try:
+                            _write_json(_sessions_file(), local_sessions)
+                        except Exception:
+                            pass
                 return tokens
     except Exception:
         pass
     return {}
+
+
+def _get_session_proxy(data_dir: Path, session: str, force_refresh: bool = False) -> tuple[str, str, str] | None:
+    """Return (endpoint, proxy_url, token) for a session, refreshing stale proxy tokens when needed."""
+    local_sessions = _read_json(_sessions_file(), {})
+    meta = local_sessions.get(session) if isinstance(local_sessions, dict) else None
+    ep = str(meta.get("endpoint") or "") if isinstance(meta, dict) else ""
+    url = str(meta.get("url") or "") if isinstance(meta, dict) else ""
+    tok = str(meta.get("token") or "") if isinstance(meta, dict) else ""
+    exp = meta.get("token_expires_at") if isinstance(meta, dict) else None
+
+    if not force_refresh and url and tok and _token_looks_valid(exp):
+        return (ep, url, tok)
+
+    if ep or force_refresh:
+        refreshed = _fetch_proxy_tokens_fallback(data_dir, force_refresh=True)
+        if ep and ep in refreshed and isinstance(refreshed[ep], dict):
+            r_url = str(refreshed[ep].get("url") or url)
+            r_tok = str(refreshed[ep].get("token") or tok)
+            if r_url and r_tok:
+                return (ep, r_url, r_tok)
+
+    if url and tok:
+        return (ep, url, tok)
+    return None
+
+
+def _normalize_contents_relpath(remote_path: str) -> str | None:
+    """Map `/content/...` to a Jupyter `/api/contents` relative path, or None if outside `/content`."""
+    p = (remote_path or "").strip()
+    if not p or p in {"/content", "/content/", "content", "content/", "."}:
+        return ""
+    if p.startswith("/content/"):
+        return p[len("/content/"):].strip("/")
+    if not p.startswith("/"):
+        return p.strip("/")
+    return None
+
+
+def _rest_contents_request(
+    data_dir: Path,
+    session: str,
+    remote_path: str,
+    method: str = "GET",
+    body: dict[str, Any] | None = None,
+    content: int = 1,
+    timeout: float = 10.0,
+) -> dict[str, Any] | None:
+    """Direct HTTP REST call to Jupyter `/api/contents/<path>` (zero WebSockets)."""
+    rel = _normalize_contents_relpath(remote_path)
+    if rel is None:
+        return None
+    proxy = _get_session_proxy(data_dir, session, force_refresh=False)
+    if not proxy:
+        return None
+
+    for attempt in range(2):
+        _ep, proxy_url, token = proxy
+        quoted = urllib.parse.quote(rel, safe="/")
+        q = f"?content={content}&authuser=0" if method == "GET" else "?authuser=0"
+        full_url = f"{proxy_url.rstrip('/')}/api/contents/{quoted}{q}"
+        data_bytes = json.dumps(body).encode("utf-8") if body is not None else None
+        headers = {
+            "X-Colab-Runtime-Proxy-Token": token,
+            "X-Colab-Client-Agent": "colab-cli",
+            "Accept": "application/json",
+        }
+        if data_bytes is not None:
+            headers["Content-Type"] = "application/json"
+        req = urllib.request.Request(full_url, data=data_bytes, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+                if not raw.strip():
+                    return {"ok": True, "status": resp.status}
+                return json.loads(raw)
+        except urllib.error.HTTPError as he:
+            if he.code in (401, 403) and attempt == 0:
+                refreshed = _get_session_proxy(data_dir, session, force_refresh=True)
+                if refreshed:
+                    proxy = refreshed
+                    continue
+            if he.code == 404:
+                raise FileNotFoundError(f"Remote path not found: {remote_path}")
+            raise
+    return None
+
+
+def _rest_download_bytes(data_dir: Path, session: str, remote_path: str, timeout: float = 15.0) -> bytes | None:
+    """Download a file under `/content/...` via HTTP REST `/api/contents`, or return None if unavailable."""
+    try:
+        obj = _rest_contents_request(data_dir, session, remote_path, method="GET", content=1, timeout=timeout)
+    except FileNotFoundError:
+        return None
+    except Exception:
+        return None
+    if not isinstance(obj, dict) or obj.get("type") == "directory":
+        return None
+    fmt = obj.get("format")
+    content_val = obj.get("content")
+    if content_val is None:
+        return None
+    if fmt == "base64":
+        return base64.b64decode(str(content_val))
+    if fmt == "json":
+        return json.dumps(content_val).encode("utf-8")
+    return str(content_val).encode("utf-8")
+
+
+def _rest_restart_kernel(data_dir: Path, session: str, timeout: float = 15.0) -> dict[str, Any] | None:
+    proxy = _get_session_proxy(data_dir, session, force_refresh=False)
+    if not proxy:
+        return None
+    _ep, proxy_url, token = proxy
+    local_sessions = _read_json(_sessions_file(), {})
+    meta = local_sessions.get(session) if isinstance(local_sessions, dict) else {}
+    kernel_id = str(meta.get("kernel_id") or "") if isinstance(meta, dict) else ""
+    if not kernel_id:
+        try:
+            klist = json.loads(_http_get_runtime_proxy(proxy_url, token, "/api/kernels", timeout=4.0))
+            if isinstance(klist, list) and klist and isinstance(klist[0], dict):
+                kernel_id = str(klist[0].get("id") or "")
+        except Exception:
+            return None
+    if not kernel_id:
+        return None
+    req = urllib.request.Request(
+        f"{proxy_url.rstrip('/')}/api/kernels/{urllib.parse.quote(kernel_id)}/restart",
+        data=b"{}",
+        headers={
+            "X-Colab-Runtime-Proxy-Token": token,
+            "X-Colab-Client-Agent": "colab-cli",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        raw = resp.read().decode("utf-8", errors="replace")
+        return json.loads(raw) if raw.strip() else {"kernel_id": kernel_id, "restarted": True}
 
 
 def _record_vm_cpu_telemetry(data_dir: Path, session: str, payload: dict[str, Any]) -> None:
@@ -682,13 +941,7 @@ def _run_keepalive_tick(data_dir: Path) -> bool:
                 "'cpu_count': os.cpu_count(), 'load_1m': round(os.getloadavg()[0], 2)}))\n"
             )
             try:
-                ex_res = subprocess.run(
-                    [_resolve_colab_bin(), "exec", "-s", sess],
-                    input=cpu_probe,
-                    capture_output=True,
-                    text=True,
-                    timeout=20,
-                )
+                ex_res, _ = _run_remote_python(sess, cpu_probe, timeout=20, data_dir=data_dir)
                 if ex_res.returncode == 0 and ex_res.stdout:
                     for ln in ex_res.stdout.splitlines():
                         if ln.startswith("KA_CPU:"):
@@ -755,47 +1008,81 @@ def _run_transfer_worker(data_dir: Path, spec_path: Path) -> int:
             drive_source = str(spec["drive_source"])
             extract_archives = bool(spec.get("extract_archives", False))
             extract_dir = str(spec.get("extract_dir") or remote_path)
+            include_pats = list(spec.get("include") or [])
+            exclude_pats = list(spec.get("exclude") or [])
             conf_b64 = base64.b64encode(conf_path.read_bytes()).decode("ascii")
-            pull_py = (
-                "import base64, glob, json, os, shutil, subprocess\n"
+            remote_xfer_dir = f"/content/.colab_transfers/{transfer_id}"
+            remote_status = f"{remote_xfer_dir}/status.json"
+            worker_src = (
+                "import json, os, shutil, subprocess, sys, time\n"
                 "from pathlib import Path\n"
-                "rc = Path('/root/.config/rclone/rclone.conf')\n"
-                "rc.parent.mkdir(parents=True, exist_ok=True)\n"
-                "rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
-                "os.chmod(rc, 0o600)\n"
-                "if not shutil.which('rclone'):\n"
-                "    subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq rclone >/dev/null'], check=True)\n"
-                "src = os.environ['SRC_DRIVE']\n"
-                "dst = os.environ['DST_PATH']\n"
-                "ext = os.environ.get('EXTRACT_ARCHIVES') == '1'\n"
-                "ext_dir = os.environ.get('EXTRACT_DIR') or dst\n"
-                "src_leaf = src.rstrip('/').rsplit('/', 1)[-1]\n"
-                "dst_leaf = dst.rstrip('/').rsplit('/', 1)[-1]\n"
-                "is_single = (not dst.endswith('/')) and ('.' in src_leaf) and (src_leaf == dst_leaf or '.' in dst_leaf)\n"
-                "if is_single:\n"
-                "    os.makedirs(os.path.dirname(dst) or '/content', exist_ok=True)\n"
-                "    subprocess.run(['rclone', 'copyto', src, dst, '--config', str(rc), '--drive-chunk-size', '128M'], check=True)\n"
-                "    targets = [dst]\n"
-                "else:\n"
-                "    os.makedirs(dst, exist_ok=True)\n"
-                "    subprocess.run(['rclone', 'copy', src, dst, '--config', str(rc), '--transfers', '8', '--drive-chunk-size', '128M'], check=True)\n"
-                "    targets = []\n"
-                "    for r, _d, fs in os.walk(dst):\n"
-                "        for fn in fs:\n"
-                "            targets.append(os.path.join(r, fn))\n"
-                "extracted = []\n"
-                "if ext:\n"
-                "    os.makedirs(ext_dir, exist_ok=True)\n"
-                "    for tp in targets:\n"
-                "        low = tp.lower()\n"
-                "        if low.endswith(('.tar', '.tar.gz', '.tgz')):\n"
-                "            subprocess.run(['tar', '-xf', tp, '-C', ext_dir], check=True)\n"
-                "            extracted.append(tp)\n"
-                "print('DRIVE_PULL_JSON:' + json.dumps({'files': len(targets), 'extracted': extracted}))\n"
+                f"xfer_dir = {remote_xfer_dir!r}\n"
+                f"status_p = {remote_status!r}\n"
+                f"src = {drive_source!r}\n"
+                f"dst = {remote_path!r}\n"
+                f"ext = {extract_archives!r}\n"
+                f"ext_dir = {extract_dir!r} or dst\n"
+                f"inc = {include_pats!r}\n"
+                f"exc = {exclude_pats!r}\n"
+                "rc = '/root/.config/rclone/rclone.conf'\n"
+                "def _wst(d):\n"
+                "    tmp = status_p + '.tmp'\n"
+                "    with open(tmp, 'w', encoding='utf-8') as f: json.dump(d, f)\n"
+                "    os.replace(tmp, status_p)\n"
+                "t0 = time.time()\n"
+                "_wst({'state': 'running', 'phase': 'vm_pull', 'started_at': t0, 'heartbeat_ts': t0})\n"
+                "try:\n"
+                "    if not shutil.which('rclone'):\n"
+                "        subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq rclone >/dev/null'], check=True)\n"
+                "    src_leaf = src.rstrip('/').rsplit('/', 1)[-1]\n"
+                "    dst_leaf = dst.rstrip('/').rsplit('/', 1)[-1]\n"
+                "    is_single = (not dst.endswith('/')) and ('.' in src_leaf) and (src_leaf == dst_leaf or '.' in dst_leaf)\n"
+                "    if is_single:\n"
+                "        os.makedirs(os.path.dirname(dst) or '/content', exist_ok=True)\n"
+                "        cmd = ['rclone', 'copyto', src, dst, '--config', rc, '--drive-chunk-size', '128M']\n"
+                "        subprocess.run(cmd, check=True)\n"
+                "        targets = [dst]\n"
+                "    else:\n"
+                "        os.makedirs(dst, exist_ok=True)\n"
+                "        cmd = ['rclone', 'copy', src, dst, '--config', rc, '--transfers', '8', '--drive-chunk-size', '128M']\n"
+                "        for p in inc: cmd.extend(['--include', p])\n"
+                "        for p in exc: cmd.extend(['--exclude', p])\n"
+                "        subprocess.run(cmd, check=True)\n"
+                "        targets = []\n"
+                "        for r, _d, fs in os.walk(dst):\n"
+                "            for fn in fs: targets.append(os.path.join(r, fn))\n"
+                "    extracted = []\n"
+                "    if ext:\n"
+                "        os.makedirs(ext_dir, exist_ok=True)\n"
+                "        for tp in targets:\n"
+                "            if tp.lower().endswith(('.tar', '.tar.gz', '.tgz')):\n"
+                "                subprocess.run(['tar', '-xf', tp, '-C', ext_dir], check=True)\n"
+                "                extracted.append(tp)\n"
+                "    _wst({'state': 'completed', 'phase': 'done', 'files': len(targets), 'extracted': extracted, 'finished_at': time.time()})\n"
+                "except Exception as e:\n"
+                "    _wst({'state': 'failed', 'error': str(e)[:400], 'finished_at': time.time()})\n"
+                "    sys.exit(1)\n"
+            )
+            launch_py = (
+                "import base64, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "for p_str in ('/root/.config/rclone/rclone.conf', '/content/rclone.conf'):\n"
+                "    rc = Path(p_str)\n"
+                "    rc.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
+                "    os.chmod(rc, 0o600)\n"
+                f"xd = {remote_xfer_dir!r}\n"
+                "os.makedirs(xd, exist_ok=True)\n"
+                f"ws = {worker_src!r}\n"
+                "wp = xd + '/_xfer.py'\n"
+                "open(wp, 'w', encoding='utf-8').write(ws)\n"
+                "p = subprocess.Popen(['nohup', sys.executable, '-u', wp], stdin=subprocess.DEVNULL, "
+                "stdout=open(xd + '/rclone.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "print('REMOTE_XFER_LAUNCHED:' + str(p.pid))\n"
             )
             p_res, _ = _run_remote_python(
                 session,
-                pull_py,
+                launch_py,
                 env_map={
                     "RCLONE_CONF_B64": conf_b64,
                     "SRC_DRIVE": drive_source,
@@ -803,7 +1090,8 @@ def _run_transfer_worker(data_dir: Path, spec_path: Path) -> int:
                     "EXTRACT_ARCHIVES": "1" if extract_archives else "0",
                     "EXTRACT_DIR": extract_dir,
                 },
-                timeout=1800,
+                timeout=90,
+                data_dir=data_dir,
             )
             with open(log_file, "a", encoding="utf-8") as lf:
                 lf.write((p_res.stdout or "") + (p_res.stderr or ""))
@@ -811,28 +1099,226 @@ def _run_transfer_worker(data_dir: Path, spec_path: Path) -> int:
                 _update(
                     {
                         "state": "failed",
-                        "error": f"drive_pull failed: {(p_res.stderr or p_res.stdout).strip()[:240]}",
+                        "error": f"drive_pull launch failed: {(p_res.stderr or p_res.stdout).strip()[:240]}",
                         "finished_at": time.time(),
                     }
                 )
                 return 1
-            info: dict[str, Any] = {}
+            # Backward-compatible synchronous mock shortcut (if mock returned DRIVE_PULL_JSON directly)
+            sync_info: dict[str, Any] | None = None
             for ln in (p_res.stdout or "").splitlines():
                 if ln.startswith("DRIVE_PULL_JSON:"):
-                    info = json.loads(ln.split("DRIVE_PULL_JSON:", 1)[1])
+                    sync_info = json.loads(ln.split("DRIVE_PULL_JSON:", 1)[1])
                     break
-            _update(
-                {
-                    "state": "completed",
-                    "phase": "done",
-                    "percent": 100.0,
-                    "pulled_to_vm": True,
-                    "remote_path": remote_path,
-                    "file_count": info.get("files"),
-                    "extracted": info.get("extracted", []),
-                    "finished_at": time.time(),
-                }
+            if sync_info is not None:
+                _update(
+                    {
+                        "state": "completed",
+                        "phase": "done",
+                        "percent": 100.0,
+                        "pulled_to_vm": True,
+                        "remote_path": remote_path,
+                        "file_count": sync_info.get("files"),
+                        "extracted": sync_info.get("extracted", []),
+                        "finished_at": time.time(),
+                    }
+                )
+                return 0
+            # Poll detached VM transfer status over REST /api/contents (zero WebSocket)
+            poll_deadline = time.monotonic() + 3600.0
+            while time.monotonic() < poll_deadline:
+                st_bytes = _rest_download_bytes(data_dir, session, remote_status, timeout=15.0)
+                if st_bytes is None:
+                    tmp_st = Path(tempfile.mkdtemp(prefix="colab_xp_"))
+                    try:
+                        lp = tmp_st / "status.json"
+                        r_dl = _run_colab(["download", "-s", session, remote_status, str(lp)], timeout=20)
+                        if r_dl.returncode == 0 and lp.is_file():
+                            st_bytes = lp.read_bytes()
+                    finally:
+                        shutil.rmtree(tmp_st, ignore_errors=True)
+                if st_bytes:
+                    try:
+                        st_obj = json.loads(st_bytes.decode("utf-8", errors="replace"))
+                    except Exception:
+                        st_obj = {}
+                    if st_obj.get("state") == "completed":
+                        _update(
+                            {
+                                "state": "completed",
+                                "phase": "done",
+                                "percent": 100.0,
+                                "pulled_to_vm": True,
+                                "remote_path": remote_path,
+                                "file_count": st_obj.get("files"),
+                                "extracted": st_obj.get("extracted", []),
+                                "finished_at": time.time(),
+                            }
+                        )
+                        return 0
+                    if st_obj.get("state") == "failed":
+                        _update(
+                            {
+                                "state": "failed",
+                                "error": str(st_obj.get("error") or "drive_pull failed on VM"),
+                                "finished_at": time.time(),
+                            }
+                        )
+                        return 1
+                time.sleep(2.0)
+            _update({"state": "failed", "error": "drive_pull timed out waiting for VM completion", "finished_at": time.time()})
+            return 1
+
+        if kind == "vm_to_drive":
+            drive_dest = str(spec["drive_dest"])
+            include_pats = list(spec.get("include") or [])
+            exclude_pats = list(spec.get("exclude") or [])
+            conf_b64 = base64.b64encode(conf_path.read_bytes()).decode("ascii")
+            remote_xfer_dir = f"/content/.colab_transfers/{transfer_id}"
+            remote_status = f"{remote_xfer_dir}/status.json"
+            worker_src = (
+                "import json, os, shutil, subprocess, sys, time\n"
+                f"status_p = {remote_status!r}\n"
+                f"src = {remote_path!r}\n"
+                f"dst = {drive_dest!r}\n"
+                f"inc = {include_pats!r}\n"
+                f"exc = {exclude_pats!r}\n"
+                "rc = '/root/.config/rclone/rclone.conf'\n"
+                "def _wst(d):\n"
+                "    tmp = status_p + '.tmp'\n"
+                "    with open(tmp, 'w', encoding='utf-8') as f: json.dump(d, f)\n"
+                "    os.replace(tmp, status_p)\n"
+                "t0 = time.time()\n"
+                "_wst({'state': 'running', 'phase': 'vm_to_drive', 'started_at': t0, 'heartbeat_ts': t0})\n"
+                "try:\n"
+                "    if not shutil.which('rclone'):\n"
+                "        subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq rclone >/dev/null'], check=True)\n"
+                "    if os.path.isfile(src):\n"
+                "        dst_target = dst if ('.' in dst.rstrip('/').rsplit('/', 1)[-1] and not dst.endswith('/')) else dst.rstrip('/') + '/' + os.path.basename(src)\n"
+                "        subprocess.run(['rclone', 'copyto', src, dst_target, '--config', rc, '--drive-chunk-size', '128M'], check=True)\n"
+                "        file_count = 1\n"
+                "        total_bytes = os.path.getsize(src)\n"
+                "    elif os.path.isdir(src):\n"
+                "        cmd = ['rclone', 'copy', src, dst, '--config', rc, '--transfers', '8', '--drive-chunk-size', '128M']\n"
+                "        for p in inc: cmd.extend(['--include', p])\n"
+                "        for p in exc: cmd.extend(['--exclude', p])\n"
+                "        subprocess.run(cmd, check=True)\n"
+                "        file_count, total_bytes = 0, 0\n"
+                "        for r, _d, fs in os.walk(src):\n"
+                "            for fn in fs:\n"
+                "                file_count += 1\n"
+                "                try: total_bytes += os.path.getsize(os.path.join(r, fn))\n"
+                "                except OSError: pass\n"
+                "    else:\n"
+                "        raise FileNotFoundError(f'Remote path not found: {src}')\n"
+                "    _wst({'state': 'completed', 'phase': 'done', 'files': file_count, 'bytes': total_bytes, 'finished_at': time.time()})\n"
+                "except Exception as e:\n"
+                "    _wst({'state': 'failed', 'error': str(e)[:400], 'finished_at': time.time()})\n"
+                "    sys.exit(1)\n"
             )
+            launch_py = (
+                "import base64, os, subprocess, sys\n"
+                "from pathlib import Path\n"
+                "for p_str in ('/root/.config/rclone/rclone.conf', '/content/rclone.conf'):\n"
+                "    rc = Path(p_str)\n"
+                "    rc.parent.mkdir(parents=True, exist_ok=True)\n"
+                "    rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
+                "    os.chmod(rc, 0o600)\n"
+                f"xd = {remote_xfer_dir!r}\n"
+                "os.makedirs(xd, exist_ok=True)\n"
+                f"ws = {worker_src!r}\n"
+                "wp = xd + '/_xfer.py'\n"
+                "open(wp, 'w', encoding='utf-8').write(ws)\n"
+                "p = subprocess.Popen(['nohup', sys.executable, '-u', wp], stdin=subprocess.DEVNULL, "
+                "stdout=open(xd + '/rclone.log', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
+                "print('REMOTE_XFER_LAUNCHED:' + str(p.pid))\n"
+            )
+            p_res, _ = _run_remote_python(
+                session,
+                launch_py,
+                env_map={"RCLONE_CONF_B64": conf_b64},
+                timeout=90,
+                data_dir=data_dir,
+            )
+            with open(log_file, "a", encoding="utf-8") as lf:
+                lf.write((p_res.stdout or "") + (p_res.stderr or ""))
+            if p_res.returncode != 0:
+                _update({"state": "failed", "error": f"vm_to_drive launch failed: {(p_res.stderr or p_res.stdout).strip()[:240]}", "finished_at": time.time()})
+                return 1
+            for ln in (p_res.stdout or "").splitlines():
+                if ln.startswith("VM_TO_DRIVE_JSON:"):
+                    info = json.loads(ln.split("VM_TO_DRIVE_JSON:", 1)[1])
+                    _update({"state": "completed", "phase": "done", "percent": 100.0, "drive_dest": drive_dest, "file_count": info.get("files"), "bytes": info.get("bytes"), "finished_at": time.time()})
+                    return 0
+            poll_deadline = time.monotonic() + 3600.0
+            while time.monotonic() < poll_deadline:
+                st_bytes = _rest_download_bytes(data_dir, session, remote_status, timeout=15.0)
+                if st_bytes is None:
+                    tmp_st = Path(tempfile.mkdtemp(prefix="colab_xp_"))
+                    try:
+                        lp = tmp_st / "status.json"
+                        r_dl = _run_colab(["download", "-s", session, remote_status, str(lp)], timeout=20)
+                        if r_dl.returncode == 0 and lp.is_file():
+                            st_bytes = lp.read_bytes()
+                    finally:
+                        shutil.rmtree(tmp_st, ignore_errors=True)
+                if st_bytes:
+                    try:
+                        st_obj = json.loads(st_bytes.decode("utf-8", errors="replace"))
+                    except Exception:
+                        st_obj = {}
+                    if st_obj.get("state") == "completed":
+                        _update({"state": "completed", "phase": "done", "percent": 100.0, "drive_dest": drive_dest, "file_count": st_obj.get("files"), "bytes": st_obj.get("bytes"), "finished_at": time.time()})
+                        return 0
+                    if st_obj.get("state") == "failed":
+                        _update({"state": "failed", "error": str(st_obj.get("error") or "vm_to_drive failed"), "finished_at": time.time()})
+                        return 1
+                time.sleep(2.0)
+            _update({"state": "failed", "error": "vm_to_drive timed out", "finished_at": time.time()})
+            return 1
+
+        if kind == "drive_to_local":
+            drive_source = str(spec["drive_source"])
+            local_path = Path(str(spec["local_path"])).expanduser()
+            include_pats = list(spec.get("include") or [])
+            exclude_pats = list(spec.get("exclude") or [])
+            src_leaf = drive_source.rstrip("/").rsplit("/", 1)[-1]
+            dst_leaf = local_path.name
+            is_single = (not str(spec["local_path"]).endswith("/")) and ("." in src_leaf) and (src_leaf == dst_leaf or "." in dst_leaf)
+            if is_single:
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                cmd = ["rclone", "copyto", drive_source, str(local_path), "--config", str(conf_path), "--stats", "2s", "--use-json-log"]
+            else:
+                local_path.mkdir(parents=True, exist_ok=True)
+                cmd = ["rclone", "copy", drive_source, str(local_path), "--config", str(conf_path), "--transfers", "4", "--stats", "2s", "--use-json-log"]
+                for p in include_pats:
+                    cmd.extend(["--include", p])
+                for p in exclude_pats:
+                    cmd.extend(["--exclude", p])
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            with open(log_file, "a", encoding="utf-8", buffering=1) as lf:
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    lf.write(line)
+                    try:
+                        obj = json.loads(line)
+                        stats = obj.get("stats") if isinstance(obj, dict) else None
+                        if isinstance(stats, dict):
+                            transferred = int(stats.get("bytes", 0) or 0)
+                            total = int(stats.get("totalBytes", 0) or 0)
+                            pct = round((transferred * 100.0 / total), 1) if total > 0 else None
+                            _update({"bytes_transferred": transferred, "percent": pct, "speed_bps": stats.get("speed"), "eta_sec": stats.get("eta"), "updated_at": time.time()})
+                    except Exception:
+                        pass
+            rc = proc.wait()
+            if rc != 0:
+                _update({"state": "failed", "error": f"rclone drive_to_local exited with code {rc}", "finished_at": time.time()})
+                return 1
+            patch: dict[str, Any] = {"state": "completed", "phase": "done", "percent": 100.0, "local_path": str(local_path), "finished_at": time.time()}
+            if is_single and local_path.is_file():
+                patch["bytes"] = local_path.stat().st_size
+                patch["sha256"] = _sha256_file(local_path)
+            _update(patch)
             return 0
 
         local_path = str(spec["local_path"])
@@ -907,23 +1393,16 @@ def _run_transfer_worker(data_dir: Path, spec_path: Path) -> int:
                 "subprocess.run(['rclone', 'copyto', os.environ['SRC_DRIVE'], dst, '--config', str(rc)], check=True)\n"
                 "print('PULLED_BYTES:' + str(os.path.getsize(dst)))\n"
             )
-            p_res = subprocess.run(
-                [
-                    _resolve_colab_bin(),
-                    "exec",
-                    "-s",
-                    session,
-                    "--env",
-                    f"RCLONE_CONF_B64={conf_b64}",
-                    "--env",
-                    f"SRC_DRIVE={drive_target}",
-                    "--env",
-                    f"DST_PATH={remote_path}",
-                ],
-                input=pull_py,
-                capture_output=True,
-                text=True,
+            p_res, _ = _run_remote_python(
+                session,
+                pull_py,
+                env_map={
+                    "RCLONE_CONF_B64": conf_b64,
+                    "SRC_DRIVE": drive_target,
+                    "DST_PATH": remote_path,
+                },
                 timeout=1800,
+                data_dir=data_dir,
             )
             with open(log_file, "a", encoding="utf-8") as lf:
                 lf.write((p_res.stdout or "") + (p_res.stderr or ""))
@@ -1007,9 +1486,47 @@ def _fetch_alarm_status() -> dict[str, Any]:
     return {"running": False}
 
 
-def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
-    ultra_monthly_cu = float(args.get("ultra_monthly_cu", 25000.0) or 25000.0)
-    budget_fraction = float(args.get("budget_fraction", 0.20) or 0.20)
+def _get_cached_usage_and_sessions(
+    data_dir: Path,
+    force_refresh: bool = False,
+) -> tuple[dict[str, Any], list[dict[str, str]]]:
+    now_m = time.monotonic()
+    if not force_refresh:
+        with _STATUS_CACHE_LOCK:
+            u_hit = _STATUS_CACHE.get("usage")
+            s_hit = _STATUS_CACHE.get("server_sessions")
+            if (
+                u_hit
+                and s_hit
+                and (now_m - u_hit[0]) < STATUS_CACHE_TTL_SEC
+                and (now_m - s_hit[0]) < STATUS_CACHE_TTL_SEC
+            ):
+                return dict(u_hit[1]), list(s_hit[1])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_u = pool.submit(_parse_usage, data_dir)
+        f_s = pool.submit(_fetch_sessions_safe)
+        usage = f_u.result()
+        server_sessions = f_s.result()
+
+    ts = time.monotonic()
+    with _STATUS_CACHE_LOCK:
+        _STATUS_CACHE["usage"] = (ts, dict(usage))
+        _STATUS_CACHE["server_sessions"] = (ts, list(server_sessions))
+    return usage, server_sessions
+
+
+def _collect_status_snapshot(
+    data_dir: Path,
+    *,
+    include_telemetry: bool = True,
+    include_alarm: bool = True,
+    force_refresh: bool = False,
+    refresh_tokens: bool = False,
+) -> dict[str, Any]:
+    if refresh_tokens:
+        _fetch_proxy_tokens_fallback(data_dir, force_refresh=True)
+        force_refresh = True
 
     local_sessions = _read_json(_sessions_file(), {})
     if not isinstance(local_sessions, dict):
@@ -1017,20 +1534,19 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
 
     http_futures: dict[str, Any] = {}
     with ThreadPoolExecutor(max_workers=6) as pool:
-        f_usage = pool.submit(_parse_usage, data_dir)
-        f_sessions = pool.submit(_fetch_sessions_safe)
-        f_alarm = pool.submit(_fetch_alarm_status)
-        for name, meta in local_sessions.items():
-            if not isinstance(meta, dict):
-                continue
-            ep = str(meta.get("endpoint") or "")
-            url = str(meta.get("url") or "")
-            tok = str(meta.get("token") or "")
-            if ep and url and tok and _token_looks_valid(meta.get("token_expires_at")):
-                http_futures[ep] = pool.submit(_fetch_single_vm_http_resources, ep, url, tok)
-        usage = f_usage.result()
-        server_sessions = f_sessions.result()
-        alarm_status = f_alarm.result()
+        f_us = pool.submit(_get_cached_usage_and_sessions, data_dir, force_refresh)
+        f_alarm = pool.submit(_fetch_alarm_status) if include_alarm else None
+        if include_telemetry:
+            for name, meta in local_sessions.items():
+                if not isinstance(meta, dict):
+                    continue
+                ep = str(meta.get("endpoint") or "")
+                url = str(meta.get("url") or "")
+                tok = str(meta.get("token") or "")
+                if ep and url and tok and _token_looks_valid(meta.get("token_expires_at")):
+                    http_futures[ep] = pool.submit(_fetch_single_vm_http_resources, ep, url, tok)
+        usage, server_sessions = f_us.result()
+        alarm_status = f_alarm.result() if f_alarm else {"running": False}
         http_resources_by_ep: dict[str, dict[str, Any] | None] = {
             ep: fut.result() for ep, fut in http_futures.items()
         }
@@ -1039,7 +1555,9 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
     leases = _get_leases(data_dir)
     now = time.time()
     session_list: list[dict[str, Any]] = []
+    orphans: list[dict[str, Any]] = []
     seen_endpoints: set[str] = set()
+    min_token_exp_min: float | None = None
 
     for name, meta in local_sessions.items():
         if not isinstance(meta, dict):
@@ -1052,6 +1570,18 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
         lease_min = ((float(lease["expires_at"]) - now) / 60.0) if lease else 0.0
         running_job = meta.get("running")
         status = f"busy ({running_job})" if running_job else "active"
+        exp_iso = meta.get("token_expires_at")
+        tok_min = None
+        if exp_iso:
+            try:
+                dt = datetime.fromisoformat(str(exp_iso).replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=timezone.utc)
+                tok_min = round((dt - datetime.now(timezone.utc)).total_seconds() / 60.0, 1)
+                if min_token_exp_min is None or tok_min < min_token_exp_min:
+                    min_token_exp_min = tok_min
+            except Exception:
+                pass
         session_list.append(
             {
                 "name": name,
@@ -1062,6 +1592,7 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
                 "machine_shape": meta.get("machine_shape") or srv.get("shape") or "STANDARD",
                 "status": status,
                 "lease_expires_in_min": round(lease_min, 1) if lease_min > 0 else None,
+                "token_expires_in_min": tok_min,
                 "web_url": _colab_web_url(endpoint),
             }
         )
@@ -1074,34 +1605,36 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
         is_orphan = srv["name"] == "?"
         sess_key = f"untracked:{ep}" if is_orphan else srv["name"]
         display_name = f"Untracked ({ep[:16]}…)" if is_orphan else srv["name"]
-        session_list.append(
-            {
-                "name": sess_key,
-                "display_name": display_name,
-                "endpoint": ep,
-                "untracked": is_orphan,
-                "accelerator": srv["hardware"] or "NONE",
-                "machine_shape": srv["shape"] or "STANDARD",
-                "status": "orphaned (server)" if is_orphan else (srv["status"] or "active"),
-                "lease_expires_in_min": None,
-                "web_url": _colab_web_url(ep),
-            }
-        )
+        rec = {
+            "name": sess_key,
+            "display_name": display_name,
+            "endpoint": ep,
+            "untracked": is_orphan,
+            "accelerator": srv["hardware"] or "NONE",
+            "machine_shape": srv["shape"] or "STANDARD",
+            "status": "orphaned (server)" if is_orphan else (srv["status"] or "active"),
+            "lease_expires_in_min": None,
+            "web_url": _colab_web_url(ep),
+        }
+        session_list.append(rec)
+        if is_orphan:
+            orphans.append(rec)
 
-    missing_eps = [s["endpoint"] for s in session_list if s.get("endpoint") and not http_resources_by_ep.get(s["endpoint"])]
-    if missing_eps:
-        fallback_tokens = _fetch_proxy_tokens_fallback(data_dir)
-        fb_targets = [(ep, fallback_tokens[ep]) for ep in missing_eps if ep in fallback_tokens]
-        if fb_targets:
-            with ThreadPoolExecutor(max_workers=min(4, len(fb_targets))) as fb_pool:
-                fb_futs = {
-                    ep: fb_pool.submit(_fetch_single_vm_http_resources, ep, info.get("url", ""), info.get("token", ""))
-                    for ep, info in fb_targets
-                }
-                for ep, fut in fb_futs.items():
-                    res_fb = fut.result()
-                    if res_fb:
-                        http_resources_by_ep[ep] = res_fb
+    if include_telemetry:
+        missing_eps = [s["endpoint"] for s in session_list if s.get("endpoint") and not http_resources_by_ep.get(s["endpoint"])]
+        if missing_eps:
+            fallback_tokens = _fetch_proxy_tokens_fallback(data_dir)
+            fb_targets = [(ep, fallback_tokens[ep]) for ep in missing_eps if ep in fallback_tokens]
+            if fb_targets:
+                with ThreadPoolExecutor(max_workers=min(4, len(fb_targets))) as fb_pool:
+                    fb_futs = {
+                        ep: fb_pool.submit(_fetch_single_vm_http_resources, ep, info.get("url", ""), info.get("token", ""))
+                        for ep, info in fb_targets
+                    }
+                    for ep, fut in fb_futs.items():
+                        res_fb = fut.result()
+                        if res_fb:
+                            http_resources_by_ep[ep] = res_fb
 
     jobs_raw = _read_json(data_dir / "detached_jobs.json", {})
     job_list = list(jobs_raw.values()) if isinstance(jobs_raw, dict) else []
@@ -1113,7 +1646,7 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
     for s in session_list:
         telem: dict[str, Any] = {}
         ep = s.get("endpoint") or ""
-        if ep and isinstance(http_resources_by_ep.get(ep), dict):
+        if include_telemetry and ep and isinstance(http_resources_by_ep.get(ep), dict):
             telem.update(http_resources_by_ep[ep])  # type: ignore[arg-type]
         cpu_rec = vm_telemetry.get(s["name"]) if isinstance(vm_telemetry.get(s["name"]), dict) else None
         if cpu_rec and (now - float(cpu_rec.get("sampled_at") or 0)) <= 600.0:
@@ -1139,18 +1672,58 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
     transfers_raw = _read_json(data_dir / "transfer_jobs.json", {})
     transfer_list = list(transfers_raw.values()) if isinstance(transfers_raw, dict) else []
     transfer_list.sort(key=lambda j: float(j.get("started_at", 0) or 0), reverse=True)
-    keepalive_status = _get_keepalive_status(data_dir)
-    active_ops = _list_active_ops()
+
+    allocs_raw = _read_json(data_dir / "alloc_jobs.json", {})
+    alloc_list = list(allocs_raw.values()) if isinstance(allocs_raw, dict) else []
+    alloc_list.sort(key=lambda j: float(j.get("started_at", 0) or 0), reverse=True)
+
+    shards_raw = _read_json(data_dir / "shard_jobs.json", {})
+    shard_list = list(shards_raw.values()) if isinstance(shards_raw, dict) else []
+    shard_list.sort(key=lambda j: float(j.get("started_at", 0) or 0), reverse=True)
+
+    watches_raw = _read_json(data_dir / "watch_jobs.json", {})
+    watch_list = list(watches_raw.values()) if isinstance(watches_raw, dict) else []
+    watch_list.sort(key=lambda j: float(j.get("started_at", 0) or 0), reverse=True)
+
+    return {
+        "usage": usage,
+        "token_expires_in_min": min_token_exp_min,
+        "sessions": session_list,
+        "orphans": orphans,
+        "jobs": job_list[:10],
+        "transfers": transfer_list[:10],
+        "allocations": alloc_list[:10],
+        "shards": shard_list[:10],
+        "watches": watch_list[:10],
+        "leases": list(leases.values()),
+        "keepalive": _get_keepalive_status(data_dir),
+        "alarm": alarm_status,
+        "active_operations": _list_active_ops(),
+    }
+
+
+def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    ultra_monthly_cu = float(args.get("ultra_monthly_cu", 25000.0) or 25000.0)
+    budget_fraction = float(args.get("budget_fraction", 0.20) or 0.20)
+    snap = _collect_status_snapshot(data_dir, include_telemetry=True, include_alarm=True, force_refresh=False)
+    usage = snap["usage"]
+    session_list = snap["sessions"]
+    job_list = snap["jobs"]
+    transfer_list = snap["transfers"]
+    active_ops = snap["active_operations"]
 
     structured = {
         "usage": usage,
         "ultra_monthly_cu": ultra_monthly_cu,
         "budget_fraction": budget_fraction,
         "sessions": session_list,
-        "jobs": job_list[:10],
-        "transfers": transfer_list[:10],
-        "keepalive": keepalive_status,
-        "alarm": alarm_status,
+        "jobs": job_list,
+        "transfers": transfer_list,
+        "allocations": snap["allocations"],
+        "shards": snap["shards"],
+        "watches": snap["watches"],
+        "keepalive": snap["keepalive"],
+        "alarm": snap["alarm"],
         "active_operations": active_ops,
     }
     summary_lines = [
@@ -1195,7 +1768,8 @@ def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
     }
 
 
-MAX_CASCADE_BUDGET_SEC = 145.0
+MAX_CASCADE_BUDGET_SEC = 240.0
+MAX_SYNC_CASCADE_WAIT_SEC = 150.0
 DEFAULT_CASCADE_TIER_TIMEOUT_SEC = 45.0
 DEFAULT_CASCADE_PROBE_TIMEOUT_SEC = 25.0
 
@@ -1225,6 +1799,238 @@ def _normalize_cascade_tiers(raw_tiers: list[Any], high_mem: bool) -> list[str]:
     return out
 
 
+def _adopt_endpoint_into_sessions(
+    data_dir: Path,
+    session: str,
+    endpoint: str,
+    accelerator: str = "NONE",
+    machine_shape: str = "STANDARD",
+) -> dict[str, Any]:
+    """Adopt an untracked server endpoint into local `~/.config/colab-cli/sessions.json`."""
+    tokens = _fetch_proxy_tokens_fallback(data_dir, force_refresh=True)
+    tok_info = tokens.get(endpoint) if isinstance(tokens, dict) else None
+    local = _read_json(_sessions_file(), {})
+    if not isinstance(local, dict):
+        local = {}
+    rec: dict[str, Any] = {
+        "name": session,
+        "endpoint": endpoint,
+        "accelerator": accelerator or "NONE",
+        "machine_shape": machine_shape or "STANDARD",
+    }
+    if isinstance(tok_info, dict):
+        if tok_info.get("url"):
+            rec["url"] = tok_info["url"]
+        if tok_info.get("token"):
+            rec["token"] = tok_info["token"]
+        exp_sec = tok_info.get("token_expires_at")
+        if isinstance(exp_sec, (int, float)) and exp_sec > 0:
+            rec["token_expires_at"] = datetime.fromtimestamp(time.time() + float(exp_sec), tz=timezone.utc).isoformat()
+    local[session] = rec
+    _write_json(_sessions_file(), local)
+    _invalidate_status_cache()
+    return rec
+
+
+def _reconcile_timeout_orphans(
+    data_dir: Path,
+    session: str,
+    before_endpoints: set[str],
+    expected_gpu: str,
+    expected_high_mem: bool,
+) -> tuple[bool, list[str]]:
+    """After a `colab new` timeout, adopt a matching newly-appeared orphan or unassign mismatched ones."""
+    time.sleep(1.0)
+    after = _fetch_sessions_safe()
+    cleaned: list[str] = []
+    adopted = False
+    for srv in after:
+        ep = srv.get("endpoint") or ""
+        if not ep or ep in before_endpoints:
+            continue
+        if srv.get("name") == session:
+            adopted = True
+            continue
+        if srv.get("name") != "?":
+            continue
+        hw = (srv.get("hardware") or "NONE").upper()
+        shape = (srv.get("shape") or "STANDARD").upper()
+        gpu_ok = hw == expected_gpu.upper()
+        hm_ok = (not expected_high_mem) or ("HIGH" in shape)
+        if not adopted and gpu_ok and hm_ok:
+            _adopt_endpoint_into_sessions(data_dir, session, ep, accelerator=hw, machine_shape=shape)
+            adopted = True
+        else:
+            try:
+                _unassign_endpoint(ep)
+                cleaned.append(ep)
+            except Exception:
+                pass
+    return adopted, cleaned
+
+
+def _execute_cascade_worker(
+    data_dir: Path,
+    alloc_id: str,
+    session: str,
+    tiers: list[str],
+    high_mem: bool,
+    require_bf16: bool,
+    keep_warm_minutes: float,
+    max_wall: float,
+    per_tier_cap: float,
+    probe_cap: float,
+    done_event: threading.Event,
+    result_box: dict[str, Any],
+) -> None:
+    def _save_alloc(patch: dict[str, Any]) -> None:
+        jobs = _read_json(data_dir / "alloc_jobs.json", {})
+        if not isinstance(jobs, dict):
+            jobs = {}
+        rec = jobs.get(alloc_id) if isinstance(jobs.get(alloc_id), dict) else {}
+        rec.update(patch)
+        jobs[alloc_id] = rec
+        _write_json(data_dir / "alloc_jobs.json", jobs)
+
+    start_t = time.monotonic()
+    deadline = start_t + max_wall
+    attempts: list[dict[str, Any]] = []
+    assigned_tier = None
+    had_timeout = False
+
+    try:
+        for tier in tiers:
+            rem = deadline - time.monotonic()
+            if rem <= 4.0:
+                attempts.append({"tier": tier, "ok": False, "skipped": True, "detail": "Cascade wall-clock budget exhausted"})
+                break
+
+            local_sessions = _read_json(_sessions_file(), {})
+            if (isinstance(local_sessions, dict) and session in local_sessions) or had_timeout:
+                if deadline - time.monotonic() > 2.0:
+                    try:
+                        _run_colab(["stop", "-s", session], timeout=min(8.0, deadline - time.monotonic() - 1.0))
+                    except Exception:
+                        pass
+
+            rem = deadline - time.monotonic()
+            if rem <= 2.0:
+                attempts.append({"tier": tier, "ok": False, "skipped": True, "detail": "Cascade wall-clock budget exhausted"})
+                break
+
+            before_eps = {s["endpoint"] for s in _fetch_sessions_safe() if s.get("endpoint")}
+            base_gpu = tier[:-8] if tier.endswith("-highmem") else tier
+            is_hm = tier.endswith("-highmem") or high_mem
+            cmd = ["new", "-s", session]
+            if base_gpu != "NONE":
+                cmd.extend(["--gpu", base_gpu])
+            if is_hm:
+                cmd.append("--high-mem")
+
+            step_timeout = max(1.0, min(per_tier_cap, rem))
+            try:
+                res = _run_colab(cmd, timeout=step_timeout)
+            except subprocess.TimeoutExpired:
+                had_timeout = True
+                adopted, cleaned = _reconcile_timeout_orphans(data_dir, session, before_eps, base_gpu, is_hm)
+                if adopted:
+                    assigned_tier = tier
+                    attempts.append({"tier": tier, "ok": True, "adopted_after_timeout": True, "cleaned_orphans": cleaned})
+                    break
+                attempts.append(
+                    {
+                        "tier": tier,
+                        "ok": False,
+                        "timed_out": True,
+                        "cleaned_orphans": cleaned,
+                        "detail": f"Timed out after {step_timeout:.1f}s",
+                    }
+                )
+                continue
+
+            if res.returncode == 0:
+                assigned_tier = tier
+                attempts.append({"tier": tier, "ok": True})
+                break
+
+            detail = (res.stderr or res.stdout).strip()[:200]
+            rejected = _is_unsupported_accelerator_error(detail)
+            attempts.append({"tier": tier, "ok": False, "rejected": rejected, "detail": detail})
+            if not rejected:
+                sleep_sec = min(1.5, max(0.0, deadline - time.monotonic() - 1.0))
+                if sleep_sec > 0:
+                    time.sleep(sleep_sec)
+
+        if not assigned_tier:
+            raise RuntimeError(f"All tiers failed within {round(time.monotonic() - start_t, 1)}s: {json.dumps(attempts)}")
+
+        probe_code = (
+            "import json, os, shutil, subprocess\n"
+            "info = {'cpu_count': os.cpu_count(), 'gpu_name': None, 'vram_gb': 0.0, 'bf16_supported': False, 'sys_ram_gb': 0.0, 'hevc_nvenc': False}\n"
+            "try:\n"
+            "    with open('/proc/meminfo') as f:\n"
+            "        for ln in f:\n"
+            "            if ln.startswith('MemTotal:'):\n"
+            "                info['sys_ram_gb'] = round(int(ln.split()[1]) / (1024*1024), 2)\n"
+            "except Exception: pass\n"
+            "try:\n"
+            "    import torch\n"
+            "    if torch.cuda.is_available():\n"
+            "        p = torch.cuda.get_device_properties(0)\n"
+            "        info['gpu_name'] = p.name\n"
+            "        info['vram_gb'] = round(p.total_memory / (1024**3), 2)\n"
+            "        info['bf16_supported'] = bool(torch.cuda.is_bf16_supported())\n"
+            "except Exception as e:\n"
+            "    info['torch_err'] = str(e)\n"
+            "if shutil.which('ffmpeg'):\n"
+            "    r = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'], capture_output=True, text=True)\n"
+            "    info['hevc_nvenc'] = 'hevc_nvenc' in r.stdout\n"
+            "print('PROBE_JSON:' + json.dumps(info))\n"
+        )
+        probe_timeout = max(5.0, min(probe_cap, max(5.0, deadline - time.monotonic())))
+        p_res, _ = _run_remote_python(session, probe_code, timeout=probe_timeout, data_dir=data_dir)
+        probe: dict[str, Any] = {}
+        for ln in (p_res.stdout or "").splitlines():
+            if ln.startswith("PROBE_JSON:"):
+                probe = json.loads(ln.split("PROBE_JSON:", 1)[1])
+                break
+
+        base_assigned = assigned_tier[:-8] if assigned_tier.endswith("-highmem") else assigned_tier
+        if require_bf16 and base_assigned not in {"NONE", "V5E1", "V6E1"} and not probe.get("bf16_supported", False):
+            _run_colab(["stop", "-s", session], timeout=30)
+            _invalidate_status_cache()
+            raise RuntimeError(f"Assigned {assigned_tier} ({probe.get('gpu_name')}) does not support BF16; stopped VM.")
+
+        if keep_warm_minutes > 0:
+            tool_colab_keep_warm(data_dir, {"session": session, "minutes": keep_warm_minutes, "reason": "Cascade allocation"})
+
+        _invalidate_status_cache()
+        vram = float(probe.get("vram_gb", 0) or 0)
+        guidance = {
+            "dataloader_num_workers": 0,
+            "recommended_precision": "bfloat16" if probe.get("bf16_supported") else "float16",
+            "suggested_crop": 768 if vram >= 75 else (640 if vram >= 38 else 512),
+            "suggested_batch": 12 if vram >= 75 else (6 if vram >= 38 else 2),
+        }
+        out = {
+            "job_id": alloc_id,
+            "state": "completed",
+            "session": session,
+            "assigned_tier": assigned_tier,
+            "attempts": attempts,
+            "hardware": probe,
+            "guidance": guidance,
+            "elapsed_sec": round(time.monotonic() - start_t, 1),
+        }
+        _save_alloc({**out, "finished_at": time.time()})
+        result_box["out"] = out
+    except Exception as exc:
+        _save_alloc({"state": "failed", "error": str(exc), "attempts": attempts, "finished_at": time.time()})
+        result_box["error"] = exc
+    finally:
+        done_event.set()
+
+
 def tool_colab_allocate_cascade(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     session = str(args["session"])
     high_mem = bool(args.get("high_mem", False))
@@ -1232,6 +2038,7 @@ def tool_colab_allocate_cascade(data_dir: Path, args: dict[str, Any]) -> dict[st
     tiers = _normalize_cascade_tiers(list(raw_tiers), high_mem)
     require_bf16 = bool(args.get("require_bf16", True))
     keep_warm_minutes = float(args.get("keep_warm_minutes", 0) or 0)
+    async_allocate = bool(args.get("async_allocate", False))
     max_wall = min(
         MAX_CASCADE_BUDGET_SEC,
         max(5.0, float(args.get("max_wall_seconds", 140.0) or 140.0)),
@@ -1243,128 +2050,68 @@ def tool_colab_allocate_cascade(data_dir: Path, args: dict[str, Any]) -> dict[st
     else:
         per_tier_cap = min(55.0, max(32.0, (max_wall - 18.0) / max(1, len(tiers))))
     probe_cap = float(os.environ.get("COLAB_CASCADE_PROBE_TIMEOUT_SEC", str(DEFAULT_CASCADE_PROBE_TIMEOUT_SEC)))
-
-    start_t = time.monotonic()
-    deadline = start_t + max_wall
-    attempts: list[dict[str, Any]] = []
-    assigned_tier = None
-    had_timeout = False
-
-    for tier in tiers:
-        rem = deadline - time.monotonic()
-        if rem <= 4.0:
-            attempts.append({"tier": tier, "ok": False, "skipped": True, "detail": "Cascade wall-clock budget exhausted"})
-            break
-
-        local_sessions = _read_json(_sessions_file(), {})
-        if (isinstance(local_sessions, dict) and session in local_sessions) or had_timeout:
-            if deadline - time.monotonic() > 2.0:
-                try:
-                    _run_colab(["stop", "-s", session], timeout=min(8.0, deadline - time.monotonic() - 1.0))
-                except Exception:
-                    pass
-
-        rem = deadline - time.monotonic()
-        if rem <= 2.0:
-            attempts.append({"tier": tier, "ok": False, "skipped": True, "detail": "Cascade wall-clock budget exhausted"})
-            break
-
-        base_gpu = tier[:-8] if tier.endswith("-highmem") else tier
-        is_hm = tier.endswith("-highmem") or high_mem
-        cmd = ["new", "-s", session]
-        if base_gpu != "NONE":
-            cmd.extend(["--gpu", base_gpu])
-        if is_hm:
-            cmd.append("--high-mem")
-
-        step_timeout = max(1.0, min(per_tier_cap, rem))
-        try:
-            res = _run_colab(cmd, timeout=step_timeout)
-        except subprocess.TimeoutExpired:
-            had_timeout = True
-            attempts.append({"tier": tier, "ok": False, "timed_out": True, "detail": f"Timed out after {step_timeout:.1f}s"})
-            continue
-
-        if res.returncode == 0:
-            assigned_tier = tier
-            attempts.append({"tier": tier, "ok": True})
-            break
-
-        detail = (res.stderr or res.stdout).strip()[:200]
-        rejected = _is_unsupported_accelerator_error(detail)
-        attempts.append({"tier": tier, "ok": False, "rejected": rejected, "detail": detail})
-        if not rejected:
-            sleep_sec = min(1.5, max(0.0, deadline - time.monotonic() - 1.0))
-            if sleep_sec > 0:
-                time.sleep(sleep_sec)
-
-    if not assigned_tier:
-        raise RuntimeError(f"All tiers failed within {round(time.monotonic() - start_t, 1)}s: {json.dumps(attempts)}")
-
-    probe_code = (
-        "import json, os, shutil, subprocess\n"
-        "info = {'cpu_count': os.cpu_count(), 'gpu_name': None, 'vram_gb': 0.0, 'bf16_supported': False, 'sys_ram_gb': 0.0, 'hevc_nvenc': False}\n"
-        "try:\n"
-        "    with open('/proc/meminfo') as f:\n"
-        "        for ln in f:\n"
-        "            if ln.startswith('MemTotal:'):\n"
-        "                info['sys_ram_gb'] = round(int(ln.split()[1]) / (1024*1024), 2)\n"
-        "except Exception: pass\n"
-        "try:\n"
-        "    import torch\n"
-        "    if torch.cuda.is_available():\n"
-        "        p = torch.cuda.get_device_properties(0)\n"
-        "        info['gpu_name'] = p.name\n"
-        "        info['vram_gb'] = round(p.total_memory / (1024**3), 2)\n"
-        "        info['bf16_supported'] = bool(torch.cuda.is_bf16_supported())\n"
-        "except Exception as e:\n"
-        "    info['torch_err'] = str(e)\n"
-        "if shutil.which('ffmpeg'):\n"
-        "    r = subprocess.run(['ffmpeg', '-hide_banner', '-encoders'], capture_output=True, text=True)\n"
-        "    info['hevc_nvenc'] = 'hevc_nvenc' in r.stdout\n"
-        "print('PROBE_JSON:' + json.dumps(info))\n"
+    sync_wait_cap = min(
+        max_wall,
+        float(os.environ.get("COLAB_CASCADE_SYNC_WAIT_SEC", str(MAX_SYNC_CASCADE_WAIT_SEC)) or MAX_SYNC_CASCADE_WAIT_SEC),
     )
-    probe_timeout = max(5.0, min(probe_cap, deadline - time.monotonic()))
-    p_res = subprocess.run(
-        [_resolve_colab_bin(), "exec", "-s", session],
-        input=probe_code,
-        capture_output=True,
-        text=True,
-        timeout=probe_timeout,
-    )
-    probe: dict[str, Any] = {}
-    for ln in p_res.stdout.splitlines():
-        if ln.startswith("PROBE_JSON:"):
-            probe = json.loads(ln.split("PROBE_JSON:", 1)[1])
-            break
 
-    if require_bf16 and assigned_tier != "NONE" and not probe.get("bf16_supported", False):
-        _run_colab(["stop", "-s", session], timeout=30)
-        raise RuntimeError(f"Assigned {assigned_tier} ({probe.get('gpu_name')}) does not support BF16; stopped VM.")
-
-    if keep_warm_minutes > 0:
-        tool_colab_keep_warm(data_dir, {"session": session, "minutes": keep_warm_minutes, "reason": "Cascade allocation"})
-
-    vram = float(probe.get("vram_gb", 0) or 0)
-    guidance = {
-        "dataloader_num_workers": 0,
-        "recommended_precision": "bfloat16" if probe.get("bf16_supported") else "float16",
-        "suggested_crop": 768 if vram >= 75 else (640 if vram >= 38 else 512),
-        "suggested_batch": 12 if vram >= 75 else (6 if vram >= 38 else 2),
-    }
-    out = {
+    alloc_id = f"alloc-{session}-{uuid.uuid4().hex[:6]}"
+    jobs = _read_json(data_dir / "alloc_jobs.json", {})
+    if not isinstance(jobs, dict):
+        jobs = {}
+    jobs[alloc_id] = {
+        "job_id": alloc_id,
         "session": session,
-        "assigned_tier": assigned_tier,
-        "attempts": attempts,
-        "hardware": probe,
-        "guidance": guidance,
+        "tiers": tiers,
+        "state": "allocating",
+        "max_wall_seconds": max_wall,
+        "started_at": time.time(),
     }
-    return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+    _write_json(data_dir / "alloc_jobs.json", jobs)
+
+    done_ev = threading.Event()
+    result_box: dict[str, Any] = {}
+    worker = threading.Thread(
+        target=_execute_cascade_worker,
+        args=(
+            data_dir,
+            alloc_id,
+            session,
+            tiers,
+            high_mem,
+            require_bf16,
+            keep_warm_minutes,
+            max_wall,
+            per_tier_cap,
+            probe_cap,
+            done_ev,
+            result_box,
+        ),
+        daemon=True,
+    )
+    worker.start()
+
+    if not async_allocate and done_ev.wait(timeout=sync_wait_cap):
+        if "error" in result_box:
+            raise result_box["error"]
+        out = result_box["out"]
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    pending = {
+        "job_id": alloc_id,
+        "session": session,
+        "state": "allocating",
+        "async": True,
+        "tiers": tiers,
+        "max_wall_seconds": max_wall,
+        "poll_hint": f"Call colab_poll_job(job_id='{alloc_id}') or colab_status() to check completion.",
+    }
+    return {"content": [{"type": "text", "text": json.dumps(pending, indent=2)}], "structuredContent": pending}
 
 
 def tool_colab_mount_rclone(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     session = str(args["session"])
-    mode = str(args.get("mode", "random_seek"))
+    mode = str(args.get("mode", "config_only"))
     mount_point = str(args.get("mount_point", "/content/drive"))
     conf_path = _find_rclone_conf(str(args.get("rclone_conf", "")))
     if not conf_path:
@@ -1374,33 +2121,43 @@ def tool_colab_mount_rclone(data_dir: Path, args: dict[str, Any]) -> dict[str, A
     conf_b64 = base64.b64encode(conf_path.read_bytes()).decode("ascii")
 
     forward_keys = args.get("forward_env_keys") or ["HF_TOKEN"]
-    env_flags: list[str] = ["--env", f"RCLONE_CONF_B64={conf_b64}", "--env", f"RCLONE_REMOTE={remote_name}", "--env", f"MOUNT_POINT={mount_point}", "--env", f"MOUNT_MODE={mode}"]
+    env_map: dict[str, str] = {
+        "RCLONE_CONF_B64": conf_b64,
+        "RCLONE_REMOTE": remote_name,
+        "MOUNT_POINT": mount_point,
+        "MOUNT_MODE": mode,
+    }
     forwarded: list[str] = []
     for k in forward_keys:
         val = _read_env_secret(str(k))
         if val:
-            env_flags.extend(["--env", f"FWD_{k}={val}"])
+            env_map[f"FWD_{k}"] = val
             forwarded.append(str(k))
 
     setup_py = (
         "import base64, os, shutil, subprocess, time\n"
         "from pathlib import Path\n"
-        "rc_dir = Path('/root/.config/rclone')\n"
-        "rc_dir.mkdir(parents=True, exist_ok=True)\n"
-        "rc_path = rc_dir / 'rclone.conf'\n"
-        "rc_path.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
-        "os.chmod(rc_path, 0o600)\n"
+        "for rc_str in ('/root/.config/rclone/rclone.conf', '/content/rclone.conf'):\n"
+        "    rc_path = Path(rc_str)\n"
+        "    rc_path.parent.mkdir(parents=True, exist_ok=True)\n"
+        "    rc_path.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
+        "    os.chmod(rc_path, 0o600)\n"
         "for k, v in os.environ.items():\n"
         "    if k.startswith('FWD_'):\n"
         "        os.environ[k[4:]] = v\n"
-        "if not shutil.which('rclone'):\n"
-        "    subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq fuse3 rclone >/dev/null'], check=True)\n"
-        "mode = os.environ.get('MOUNT_MODE', 'random_seek')\n"
+        "mode = os.environ.get('MOUNT_MODE', 'config_only')\n"
         "mp = os.environ.get('MOUNT_POINT', '/content/drive')\n"
         "remote = os.environ.get('RCLONE_REMOTE', 'gdrive_root')\n"
+        "if not shutil.which('rclone'):\n"
+        "    pkgs = 'rclone' if mode == 'config_only' else 'fuse3 rclone'\n"
+        "    subprocess.run(['bash', '-c', f'apt-get update -qq && apt-get install -y -qq {pkgs} >/dev/null'], check=True)\n"
+        "elif mode != 'config_only' and not (shutil.which('fusermount3') or shutil.which('fusermount')):\n"
+        "    subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq fuse3 >/dev/null'], check=True)\n"
         "if mode != 'config_only':\n"
         "    os.makedirs(mp, exist_ok=True)\n"
-        "    subprocess.run(['fusermount', '-u', mp], capture_output=True)\n"
+        "    fm = shutil.which('fusermount3') or shutil.which('fusermount')\n"
+        "    if fm:\n"
+        "        subprocess.run([fm, '-u', mp], capture_output=True)\n"
         "    cmd = ['rclone', 'mount', f'{remote}:', mp, '--read-only', '--daemon', '--allow-other']\n"
         "    if mode == 'streaming':\n"
         "        cmd += ['--vfs-cache-mode', 'full', '--vfs-read-chunk-size', '256M', '--vfs-read-ahead', '256M', '--buffer-size', '256M', '--vfs-cache-max-size', '16G']\n"
@@ -1414,13 +2171,7 @@ def tool_colab_mount_rclone(data_dir: Path, args: dict[str, Any]) -> dict[str, A
         "    ls = subprocess.run(['rclone', 'lsd', f'{remote}:', '--max-depth', '1'], capture_output=True, text=True, check=True)\n"
         "    print('RCLONE_OK:' + str(len(ls.stdout.splitlines())) + ' roots')\n"
     )
-    res = subprocess.run(
-        [_resolve_colab_bin(), "exec", "-s", session, *env_flags],
-        input=setup_py,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
+    res, runner_used = _run_remote_python(session, setup_py, env_map=env_map, timeout=90, data_dir=data_dir)
     if res.returncode != 0:
         raise RuntimeError(f"rclone mount failed: {(res.stderr or res.stdout).strip()}")
 
@@ -1429,7 +2180,9 @@ def tool_colab_mount_rclone(data_dir: Path, args: dict[str, Any]) -> dict[str, A
         "mode": mode,
         "remote": remote_name,
         "mount_point": mount_point if mode != "config_only" else None,
+        "rclone_conf_paths": ["/root/.config/rclone/rclone.conf", "/content/rclone.conf"],
         "forwarded_env_keys": forwarded,
+        "runner_used": runner_used,
         "output": res.stdout.strip(),
     }
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
@@ -1446,12 +2199,323 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
+def _launch_transfer_worker(
+    data_dir: Path,
+    transfer_id: str,
+    spec: dict[str, Any],
+    init_rec: dict[str, Any],
+    async_requested: bool,
+) -> dict[str, Any]:
+    sync_wait_cap = float(os.environ.get("COLAB_SYNC_TRANSFER_WAIT_SEC", "115") or 115)
+    transfers_dir = data_dir / "transfers"
+    transfers_dir.mkdir(parents=True, exist_ok=True)
+    log_file = transfers_dir / f"{transfer_id}.log"
+    spec_file = transfers_dir / f"{transfer_id}.spec.json"
+    spec = {**spec, "transfer_id": transfer_id, "log_file": str(log_file)}
+    spec_file.write_text(json.dumps(spec), encoding="utf-8")
+
+    init_rec = {**init_rec, "transfer_id": transfer_id, "job_id": transfer_id, "log_file": str(log_file), "started_at": time.time()}
+    jobs = _read_json(data_dir / "transfer_jobs.json", {})
+    if not isinstance(jobs, dict):
+        jobs = {}
+    jobs[transfer_id] = init_rec
+    _write_json(data_dir / "transfer_jobs.json", jobs)
+
+    subprocess.Popen(
+        [
+            sys.executable,
+            "-B",
+            os.path.abspath(__file__),
+            "--data-dir",
+            str(data_dir),
+            "--transfer-worker",
+            str(spec_file),
+        ],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    if async_requested:
+        out = dict(init_rec)
+        out["async"] = True
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    wait_deadline = time.monotonic() + max(1.0, sync_wait_cap)
+    while time.monotonic() < wait_deadline:
+        cur_jobs = _read_json(data_dir / "transfer_jobs.json", {})
+        cur = cur_jobs.get(transfer_id) if isinstance(cur_jobs, dict) else None
+        if isinstance(cur, dict):
+            if cur.get("state") == "completed":
+                out = dict(cur)
+                out["async"] = False
+                return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+            if cur.get("state") == "failed":
+                raise RuntimeError(str(cur.get("error") or f"{init_rec.get('mode') or 'transfer'} failed"))
+        time.sleep(0.25)
+
+    cur_jobs = _read_json(data_dir / "transfer_jobs.json", {})
+    cur = cur_jobs.get(transfer_id) if isinstance(cur_jobs, dict) else init_rec
+    out = dict(cur if isinstance(cur, dict) else init_rec)
+    out["async"] = True
+    return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+
+def _rest_glob_content(data_dir: Path, session: str, remote_glob: str) -> list[str] | None:
+    """List matching files under `/content/...` via pure HTTP REST `/api/contents`."""
+    if not remote_glob.startswith("/content/"):
+        return None
+    # Split base directory before first glob wildcard
+    parts = remote_glob.split("/")
+    base_parts: list[str] = []
+    for p in parts:
+        if any(ch in p for ch in "*?["):
+            break
+        base_parts.append(p)
+    base_dir = "/".join(base_parts) or "/content"
+    recursive = "**" in remote_glob
+
+    matched: list[str] = []
+    queue: list[str] = [base_dir]
+    visited: set[str] = set()
+    while queue:
+        cur_dir = queue.pop(0)
+        if cur_dir in visited:
+            continue
+        visited.add(cur_dir)
+        obj = _rest_contents_request(data_dir, session, cur_dir, method="GET", content=1, timeout=10.0)
+        if not isinstance(obj, dict) or obj.get("type") != "directory":
+            return None
+        for entry in obj.get("content") or []:
+            if not isinstance(entry, dict):
+                continue
+            rel_p = str(entry.get("path") or "").lstrip("/")
+            full_p = f"/content/{rel_p}" if rel_p else "/content"
+            if entry.get("type") == "directory":
+                if recursive or len(full_p.split("/")) < len(parts):
+                    queue.append(full_p)
+            else:
+                if fnmatch.fnmatch(full_p, remote_glob):
+                    matched.append(full_p)
+    return sorted(matched)
+
+
 def tool_colab_smart_transfer(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     direction = str(args["direction"])
     session = str(args.get("session") or "")
     mode = str(args.get("mode", "auto"))
     drive_cache = str(args.get("drive_cache_path", "gdrive_root:Colab Notebooks/colab_pilot_cache"))
     conf_path = _find_rclone_conf()
+    include_pats = [str(x) for x in (args.get("include") or [])]
+    exclude_pats = [str(x) for x in (args.get("exclude") or [])]
+
+    # 1. Google Drive listing (zero CU, local rclone)
+    if direction == "drive_ls":
+        if not conf_path:
+            raise FileNotFoundError("No rclone.conf found for drive_ls")
+        drive_source = str(args.get("drive_source") or args.get("drive_dest") or drive_cache).strip()
+        max_depth = int(args.get("max_depth", 1) or 1)
+        cmd = ["rclone", "lsjson", drive_source, "--config", str(conf_path)]
+        if max_depth > 1:
+            cmd.extend(["--recursive", "--max-depth", str(max_depth)])
+        for p in include_pats:
+            cmd.extend(["--include", p])
+        for p in exclude_pats:
+            cmd.extend(["--exclude", p])
+        res = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=45)
+        if res.returncode != 0:
+            raise RuntimeError(f"drive_ls failed: {(res.stderr or res.stdout).strip()[:240]}")
+        raw_items = json.loads(res.stdout) if res.stdout.strip() else []
+        entries = [
+            {
+                "path": it.get("Path"),
+                "name": it.get("Name"),
+                "size": it.get("Size"),
+                "mod_time": it.get("ModTime"),
+                "is_dir": bool(it.get("IsDir", False)),
+            }
+            for it in (raw_items if isinstance(raw_items, list) else [])
+            if isinstance(it, dict)
+        ]
+        out = {
+            "direction": "drive_ls",
+            "drive_source": drive_source,
+            "count": len(entries),
+            "entries": entries,
+        }
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    # 2. Google Drive -> Local workstation pull (zero CU)
+    if direction == "drive_to_local":
+        if not conf_path:
+            raise FileNotFoundError("No rclone.conf found for drive_to_local")
+        drive_source = str(args.get("drive_source") or "").strip()
+        local_path = str(args.get("local_path") or "").strip()
+        if not drive_source or not local_path:
+            raise ValueError("`drive_source` and `local_path` are required for direction='drive_to_local'")
+        transfer_id = str(args.get("transfer_id") or f"d2l-{uuid.uuid4().hex[:8]}")
+        return _launch_transfer_worker(
+            data_dir,
+            transfer_id,
+            spec={
+                "kind": "drive_to_local",
+                "drive_source": drive_source,
+                "local_path": local_path,
+                "conf_path": str(conf_path),
+                "include": include_pats,
+                "exclude": exclude_pats,
+            },
+            init_rec={
+                "mode": "drive_to_local",
+                "direction": "drive_to_local",
+                "drive_source": drive_source,
+                "local_path": local_path,
+                "state": "running",
+                "phase": "drive_to_local",
+                "percent": 0.0,
+            },
+            async_requested=bool(args.get("async_transfer", False)),
+        )
+
+    # 3. Colab VM -> Google Drive push (detached on VM, zero workstation bounce)
+    if direction == "vm_to_drive":
+        if not session:
+            raise ValueError("`session` is required for direction='vm_to_drive'")
+        if not conf_path:
+            raise FileNotFoundError("No rclone.conf found for vm_to_drive")
+        remote_path = str(args.get("remote_path") or "").strip()
+        drive_dest = str(args.get("drive_dest") or args.get("drive_cache_path") or "").strip()
+        if not remote_path or not drive_dest:
+            raise ValueError("`remote_path` and `drive_dest` are required for direction='vm_to_drive'")
+        transfer_id = str(args.get("transfer_id") or f"v2d-{uuid.uuid4().hex[:8]}")
+        return _launch_transfer_worker(
+            data_dir,
+            transfer_id,
+            spec={
+                "kind": "vm_to_drive",
+                "session": session,
+                "remote_path": remote_path,
+                "drive_dest": drive_dest,
+                "conf_path": str(conf_path),
+                "include": include_pats,
+                "exclude": exclude_pats,
+            },
+            init_rec={
+                "mode": "vm_to_drive",
+                "direction": "vm_to_drive",
+                "session": session,
+                "remote_path": remote_path,
+                "drive_dest": drive_dest,
+                "state": "running",
+                "phase": "vm_to_drive",
+                "percent": 0.0,
+            },
+            async_requested=bool(args.get("async_transfer", False)),
+        )
+
+    # 4. Clean code bundle pack (optional 0-CU py_compile) -> multi-VM parallel deploy
+    if mode == "code_bundle":
+        raw_paths = args.get("paths") or ([args["local_path"]] if args.get("local_path") else [])
+        if not raw_paths:
+            raise ValueError("`paths` (or `local_path`) is required for mode='code_bundle'")
+        target_sessions = [str(s).strip() for s in (args.get("sessions") or ([session] if session else [])) if str(s).strip()]
+        if not target_sessions:
+            raise ValueError("`sessions` (or `session`) is required for mode='code_bundle'")
+        remote_dir = str(args.get("remote_path") or "/content/work").strip()
+        run_py_compile = bool(args.get("py_compile", True))
+        skip_names = {"__pycache__", ".git", ".DS_Store", ".mypy_cache", ".pytest_cache", "node_modules"}
+
+        compiled_count = 0
+        packed_files = 0
+        tmp_dir = Path(tempfile.mkdtemp(prefix="colab_bundle_"))
+        bundle_tar = tmp_dir / f"code_bundle_{uuid.uuid4().hex[:8]}.tar.gz"
+        try:
+            with tarfile.open(bundle_tar, "w:gz") as tf:
+                for raw_p in raw_paths:
+                    p = Path(str(raw_p)).expanduser().resolve()
+                    if not p.exists():
+                        raise FileNotFoundError(f"code_bundle path not found: {p}")
+                    if p.is_file():
+                        if run_py_compile and p.suffix == ".py":
+                            py_compile.compile(str(p), doraise=True)
+                            compiled_count += 1
+                        tf.add(str(p), arcname=p.name)
+                        packed_files += 1
+                    else:
+                        base_parent = p.parent
+                        for root_d, dirnames, filenames in os.walk(p):
+                            dirnames[:] = [d for d in dirnames if d not in skip_names]
+                            for fn in filenames:
+                                if fn in skip_names or fn.endswith((".pyc", ".pyo")):
+                                    continue
+                                fp = Path(root_d) / fn
+                                if run_py_compile and fp.suffix == ".py":
+                                    py_compile.compile(str(fp), doraise=True)
+                                    compiled_count += 1
+                                tf.add(str(fp), arcname=str(fp.relative_to(base_parent)))
+                                packed_files += 1
+            bundle_bytes = bundle_tar.stat().st_size
+
+            def _deploy_one(sess_name: str) -> dict[str, Any]:
+                remote_tar = f"/content/.colab_bundle_{bundle_tar.name}"
+                if bundle_bytes <= 24 * 1024 * 1024:
+                    res_up = _run_colab(["upload", "-s", sess_name, str(bundle_tar), remote_tar], timeout=120)
+                    if res_up.returncode != 0:
+                        raise RuntimeError(f"Upload bundle to {sess_name} failed: {(res_up.stderr or res_up.stdout).strip()[:200]}")
+                    ext_py = (
+                        f"import os, subprocess\n"
+                        f"os.makedirs({remote_dir!r}, exist_ok=True)\n"
+                        f"subprocess.run(['tar', '-xzf', {remote_tar!r}, '-C', {remote_dir!r}], check=True)\n"
+                        f"os.remove({remote_tar!r})\n"
+                        f"print('BUNDLE_OK')\n"
+                    )
+                    r_ex, runner_u = _run_remote_python(sess_name, ext_py, timeout=60, data_dir=data_dir)
+                    if r_ex.returncode != 0:
+                        raise RuntimeError(f"Extract bundle on {sess_name} failed: {(r_ex.stderr or r_ex.stdout).strip()[:200]}")
+                    return {"session": sess_name, "ok": True, "transport": "direct", "runner": runner_u, "remote_dir": remote_dir}
+                if not conf_path:
+                    raise FileNotFoundError("Bundle >24 MiB requires rclone.conf for Drive staging")
+                drive_dst = f"{drive_cache.rstrip('/')}/{bundle_tar.name}"
+                r_pull = tool_colab_smart_transfer(
+                    data_dir,
+                    {
+                        "session": sess_name,
+                        "direction": "drive_to_vm",
+                        "drive_source": drive_dst,
+                        "remote_path": remote_tar,
+                        "extract_archives": True,
+                        "extract_dir": remote_dir,
+                    },
+                )["structuredContent"]
+                return {"session": sess_name, "ok": True, "transport": "drive_pull", "remote_dir": remote_dir, "detail": r_pull}
+
+            if bundle_bytes > 24 * 1024 * 1024:
+                if not conf_path:
+                    raise FileNotFoundError("Bundle >24 MiB requires rclone.conf for Drive staging")
+                r_stage = subprocess.run(
+                    ["rclone", "copy", str(bundle_tar), drive_cache, "--config", str(conf_path)],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                )
+                if r_stage.returncode != 0:
+                    raise RuntimeError(f"Stage code_bundle to Drive failed: {(r_stage.stderr or r_stage.stdout).strip()[:200]}")
+
+            with ThreadPoolExecutor(max_workers=min(4, len(target_sessions))) as pool:
+                deployed = list(pool.map(_deploy_one, target_sessions))
+            out = {
+                "mode": "code_bundle",
+                "direction": direction,
+                "remote_dir": remote_dir,
+                "packed_files": packed_files,
+                "py_compiled": compiled_count,
+                "bundle_bytes": bundle_bytes,
+                "sessions": deployed,
+            }
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # Batch multi-file upload or download
     files_arg = args.get("files")
@@ -1540,84 +2604,32 @@ def tool_colab_smart_transfer(data_dir: Path, args: dict[str, Any]) -> dict[str,
         extract_archives = bool(args.get("extract_archives", False))
         extract_dir = str(args.get("extract_dir") or remote_path).strip()
         transfer_id = str(args.get("transfer_id") or f"pull-{uuid.uuid4().hex[:8]}")
-        async_requested = bool(args.get("async_transfer", False))
-        sync_wait_cap = float(os.environ.get("COLAB_SYNC_TRANSFER_WAIT_SEC", "115") or 115)
-
-        transfers_dir = data_dir / "transfers"
-        transfers_dir.mkdir(parents=True, exist_ok=True)
-        log_file = transfers_dir / f"{transfer_id}.log"
-        spec_file = transfers_dir / f"{transfer_id}.spec.json"
-        spec_file.write_text(
-            json.dumps(
-                {
-                    "transfer_id": transfer_id,
-                    "kind": "drive_pull",
-                    "drive_source": drive_source,
-                    "conf_path": str(conf_path),
-                    "session": session,
-                    "remote_path": remote_path,
-                    "extract_archives": extract_archives,
-                    "extract_dir": extract_dir,
-                    "log_file": str(log_file),
-                }
-            ),
-            encoding="utf-8",
+        return _launch_transfer_worker(
+            data_dir,
+            transfer_id,
+            spec={
+                "kind": "drive_pull",
+                "drive_source": drive_source,
+                "conf_path": str(conf_path),
+                "session": session,
+                "remote_path": remote_path,
+                "extract_archives": extract_archives,
+                "extract_dir": extract_dir,
+                "include": include_pats,
+                "exclude": exclude_pats,
+            },
+            init_rec={
+                "mode": "drive_pull",
+                "direction": "drive_to_vm",
+                "session": session,
+                "drive_source": drive_source,
+                "remote_path": remote_path,
+                "state": "running",
+                "phase": "vm_pull",
+                "percent": 0.0,
+            },
+            async_requested=bool(args.get("async_transfer", False)),
         )
-        jobs = _read_json(data_dir / "transfer_jobs.json", {})
-        if not isinstance(jobs, dict):
-            jobs = {}
-        init_rec = {
-            "transfer_id": transfer_id,
-            "job_id": transfer_id,
-            "mode": "drive_pull",
-            "direction": "drive_to_vm",
-            "session": session,
-            "drive_source": drive_source,
-            "remote_path": remote_path,
-            "state": "running",
-            "phase": "vm_pull",
-            "percent": 0.0,
-            "log_file": str(log_file),
-            "started_at": time.time(),
-        }
-        jobs[transfer_id] = init_rec
-        _write_json(data_dir / "transfer_jobs.json", jobs)
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-B",
-                os.path.abspath(__file__),
-                "--data-dir",
-                str(data_dir),
-                "--transfer-worker",
-                str(spec_file),
-            ],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        if async_requested:
-            out = dict(init_rec)
-            out["async"] = True
-            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
-        wait_deadline = time.monotonic() + max(1.0, sync_wait_cap)
-        while time.monotonic() < wait_deadline:
-            cur_jobs = _read_json(data_dir / "transfer_jobs.json", {})
-            cur = cur_jobs.get(transfer_id) if isinstance(cur_jobs, dict) else None
-            if isinstance(cur, dict):
-                if cur.get("state") == "completed":
-                    out = dict(cur)
-                    out["async"] = False
-                    return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
-                if cur.get("state") == "failed":
-                    raise RuntimeError(str(cur.get("error") or "drive_pull transfer failed"))
-            time.sleep(0.25)
-        cur_jobs = _read_json(data_dir / "transfer_jobs.json", {})
-        cur = cur_jobs.get(transfer_id) if isinstance(cur_jobs, dict) else init_rec
-        out = dict(cur if isinstance(cur, dict) else init_rec)
-        out["async"] = True
-        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
     if direction == "upload":
         if not args.get("local_path") or not args.get("remote_path"):
@@ -1793,7 +2805,7 @@ def tool_colab_smart_transfer(data_dir: Path, args: dict[str, Any]) -> dict[str,
                 "assert h.hexdigest() == exp, 'SHA256 mismatch'\n"
                 "print('CHUNK_OK:' + str(os.path.getsize(rp)))\n"
             )
-            r_res = subprocess.run([colab_bin, "exec", "-s", session], input=reasm, capture_output=True, text=True, timeout=300)
+            r_res, _ = _run_remote_python(session, reasm, timeout=300, data_dir=data_dir)
             if r_res.returncode != 0:
                 raise RuntimeError(r_res.stderr or r_res.stdout)
             out = {"mode": "chunked", "direction": "upload", "bytes": size_bytes, "chunks": len(parts), "sha256": expected_sha, "remote_path": remote_path}
@@ -1810,15 +2822,17 @@ def tool_colab_smart_transfer(data_dir: Path, args: dict[str, Any]) -> dict[str,
             raise ValueError("`local_path` (destination directory) is required for remote_glob download")
         local_dir = Path(str(args["local_path"])).expanduser()
         local_dir.mkdir(parents=True, exist_ok=True)
-        g_py = f"import glob, json, os\nprint('GLOB_JSON:' + json.dumps(sorted(p for p in glob.glob({remote_glob!r}) if os.path.isfile(p))))\n"
-        g_res, _ = _run_remote_python(session, g_py, timeout=30)
-        if g_res.returncode != 0:
-            raise RuntimeError(f"remote_glob failed: {(g_res.stderr or g_res.stdout).strip()[:200]}")
-        matched: list[str] = []
-        for ln in (g_res.stdout or "").splitlines():
-            if ln.startswith("GLOB_JSON:"):
-                matched = json.loads(ln.split("GLOB_JSON:", 1)[1])
-                break
+        matched = _rest_glob_content(data_dir, session, remote_glob)
+        if matched is None:
+            g_py = f"import glob, json, os\nprint('GLOB_JSON:' + json.dumps(sorted(p for p in glob.glob({remote_glob!r}) if os.path.isfile(p))))\n"
+            g_res, _ = _run_remote_python(session, g_py, timeout=30, data_dir=data_dir)
+            if g_res.returncode != 0:
+                raise RuntimeError(f"remote_glob failed: {(g_res.stderr or g_res.stdout).strip()[:200]}")
+            matched = []
+            for ln in (g_res.stdout or "").splitlines():
+                if ln.startswith("GLOB_JSON:"):
+                    matched = json.loads(ln.split("GLOB_JSON:", 1)[1])
+                    break
         if not matched:
             raise FileNotFoundError(f"No remote files matched {remote_glob!r} on {session}")
         dl_files: list[dict[str, Any]] = []
@@ -1854,19 +2868,52 @@ def tool_colab_smart_transfer(data_dir: Path, args: dict[str, Any]) -> dict[str,
 
 def build_detached_wrapper_source() -> str:
     """Return the standalone _wrapper.py source executed via nohup on Colab VMs."""
-    return '''import fnmatch, json, os, shutil, subprocess, sys, threading, time
+    return '''import collections, fnmatch, json, os, shutil, subprocess, sys, threading, time
 job_dir, script, s_args, job_id = sys.argv[1], sys.argv[2], json.loads(sys.argv[3]), sys.argv[4]
 sync_dir = sys.argv[5] if len(sys.argv) > 5 else ""
 drive_sync_dest = sys.argv[6] if len(sys.argv) > 6 else ""
 sync_include = json.loads(sys.argv[7]) if len(sys.argv) > 7 and sys.argv[7] else []
 work_cwd = sys.argv[8] if len(sys.argv) > 8 else ""
 custom_log_p = sys.argv[9] if len(sys.argv) > 9 else ""
+sync_interval_sec = max(5.0, float(sys.argv[10])) if len(sys.argv) > 10 and sys.argv[10] else 30.0
+setup_commands = json.loads(sys.argv[11]) if len(sys.argv) > 11 and sys.argv[11] else []
+script_type = sys.argv[12] if len(sys.argv) > 12 and sys.argv[12] else "python"
+watch_drive = json.loads(sys.argv[13]) if len(sys.argv) > 13 and sys.argv[13] else None
+
 status_p = f"{job_dir}/status.json"
+tail_p = f"{job_dir}/tail.txt"
 log_p = f"{job_dir}/job.log"
 if custom_log_p:
     os.makedirs(os.path.dirname(custom_log_p) or ".", exist_ok=True)
 
+tail_buf = collections.deque(maxlen=200)
+tail_lock = threading.Lock()
+tail_partial = [""]
+
+def _append_log_text(lf, extra_lf, text):
+    norm = text.replace("\\r", "\\n")
+    lf.write(norm)
+    if extra_lf is not None:
+        extra_lf.write(norm)
+    with tail_lock:
+        combined = tail_partial[0] + norm
+        parts = combined.split("\\n")
+        tail_partial[0] = parts[-1]
+        for ln in parts[:-1]:
+            tail_buf.append(ln)
+
+def write_tail():
+    with tail_lock:
+        lines = list(tail_buf)
+        if tail_partial[0]:
+            lines.append(tail_partial[0])
+    tmp = tail_p + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("\\n".join(lines[-200:]) + ("\\n" if lines else ""))
+    os.replace(tmp, tail_p)
+
 def write_st(st):
+    write_tail()
     tmp = status_p + ".tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(st, f)
@@ -1920,81 +2967,85 @@ def cpu_stats():
 synced_files = {}
 sync_state = {"last_drive_sync_ts": None, "synced_file_count": 0, "last_sync_attempt_ts": 0.0}
 rclone_conf_vm = os.environ.get("RCLONE_CONFIG", "/root/.config/rclone/rclone.conf")
+if not os.path.isfile(rclone_conf_vm) and os.path.isfile("/content/rclone.conf"):
+    rclone_conf_vm = "/content/rclone.conf"
 
 def _matches_include(name):
     if not sync_include:
         return True
     return any(fnmatch.fnmatch(name, pat) for pat in sync_include)
 
-def sync_checkpoints(final=False):
-    if not sync_dir or not drive_sync_dest:
+def mirror_job_meta_to_drive():
+    if not drive_sync_dest or not shutil.which("rclone") or not os.path.isfile(rclone_conf_vm):
         return
-    if not os.path.isdir(sync_dir) or not shutil.which("rclone") or not os.path.isfile(rclone_conf_vm):
+    meta_dest = drive_sync_dest.rstrip("/") + f"/_colab_job/{job_id}"
+    for local_f, name in ((status_p, "status.json"), (tail_p, "tail.txt")):
+        if os.path.isfile(local_f):
+            try:
+                subprocess.run(
+                    ["rclone", "copyto", local_f, f"{meta_dest}/{name}", "--config", rclone_conf_vm],
+                    capture_output=True, text=True, timeout=45,
+                )
+            except Exception:
+                pass
+
+def sync_checkpoints(final=False):
+    if not drive_sync_dest:
+        return
+    if not shutil.which("rclone") or not os.path.isfile(rclone_conf_vm):
         return
     now = time.time()
-    if not final and (now - sync_state["last_sync_attempt_ts"]) < 15.0:
-        return
-    changed = False
-    matched = []
-    for root_dir, _dirs, files in os.walk(sync_dir):
-        for fn in files:
-            if not _matches_include(fn):
-                continue
-            fp = os.path.join(root_dir, fn)
-            try:
-                st = os.stat(fp)
-            except OSError:
-                continue
-            sig = (st.st_mtime_ns, st.st_size)
-            matched.append((fp, sig))
-            if synced_files.get(fp) != sig:
-                changed = True
-    if not changed and not final:
+    if not final and (now - sync_state["last_sync_attempt_ts"]) < sync_interval_sec:
         return
     sync_state["last_sync_attempt_ts"] = now
-    cmd = ["rclone", "copy", sync_dir, drive_sync_dest, "--config", rclone_conf_vm]
-    for pat in sync_include:
-        cmd.extend(["--include", pat])
-    try:
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
-        if r.returncode == 0:
-            for fp, sig in matched:
-                synced_files[fp] = sig
-            if os.path.isfile(log_p):
-                subprocess.run(
-                    ["rclone", "copyto", log_p, drive_sync_dest.rstrip("/") + "/job.log", "--config", rclone_conf_vm],
-                    capture_output=True, text=True, timeout=60,
-                )
-            sync_state["last_drive_sync_ts"] = time.time()
-            sync_state["synced_file_count"] = len(synced_files)
-    except Exception:
-        pass
+    if sync_dir and os.path.isdir(sync_dir):
+        changed = False
+        matched = []
+        for root_dir, _dirs, files in os.walk(sync_dir):
+            for fn in files:
+                if not _matches_include(fn):
+                    continue
+                fp = os.path.join(root_dir, fn)
+                try:
+                    st = os.stat(fp)
+                except OSError:
+                    continue
+                sig = (st.st_mtime_ns, st.st_size)
+                matched.append((fp, sig))
+                if synced_files.get(fp) != sig:
+                    changed = True
+        if changed or final:
+            cmd = ["rclone", "copy", sync_dir, drive_sync_dest, "--config", rclone_conf_vm]
+            for pat in sync_include:
+                cmd.extend(["--include", pat])
+            try:
+                r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+                if r.returncode == 0:
+                    for fp, sig in matched:
+                        synced_files[fp] = sig
+                    sync_state["last_drive_sync_ts"] = time.time()
+                    sync_state["synced_file_count"] = len(synced_files)
+            except Exception:
+                pass
+    mirror_job_meta_to_drive()
 
 t0 = time.time()
 proc_env = os.environ.copy()
 if work_cwd:
     cur_pp = proc_env.get("PYTHONPATH", "")
     proc_env["PYTHONPATH"] = f"{work_cwd}:{cur_pp}" if cur_pp else work_cwd
-proc = subprocess.Popen(
-    [sys.executable, "-u", script, *s_args],
-    cwd=work_cwd or None,
-    env=proc_env,
-    stdout=subprocess.PIPE,
-    stderr=subprocess.STDOUT,
-    text=True,
-    bufsize=1,
-)
+
+cur_pid = [os.getpid()]
 done_ev = threading.Event()
 
 def hb():
     while not done_ev.is_set():
         gu, vr = gpu_stats()
         cp, cc, l1 = cpu_stats()
-        sync_checkpoints(final=False)
         write_st({
             "job_id": job_id,
             "state": "running",
-            "pid": proc.pid,
+            "pid": cur_pid[0],
             "cwd": work_cwd or None,
             "log_path": custom_log_p or log_p,
             "started_at": t0,
@@ -2009,22 +3060,111 @@ def hb():
             "last_drive_sync_ts": sync_state["last_drive_sync_ts"],
             "synced_file_count": sync_state["synced_file_count"],
         })
+        sync_checkpoints(final=False)
         done_ev.wait(10.0)
 
 th = threading.Thread(target=hb, daemon=True)
 th.start()
 extra_lf = open(custom_log_p, "w", encoding="utf-8", buffering=1) if custom_log_p else None
+rc = 0
 try:
     with open(log_p, "w", encoding="utf-8", buffering=1) as lf:
-        for ch in iter(lambda: proc.stdout.read(256), ""):
-            norm = ch.replace("\\r", "\\n")
-            lf.write(norm)
-            if extra_lf is not None:
-                extra_lf.write(norm)
+        for idx, scmd in enumerate(setup_commands):
+            _append_log_text(lf, extra_lf, f"[setup {idx + 1}/{len(setup_commands)}] $ {scmd}\\n")
+            sp = subprocess.Popen(
+                ["bash", "-lc", scmd],
+                cwd=work_cwd or None,
+                env=proc_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            cur_pid[0] = sp.pid
+            for ch in iter(lambda: sp.stdout.read(256), ""):
+                _append_log_text(lf, extra_lf, ch)
+            src = sp.wait()
+            if src != 0:
+                _append_log_text(lf, extra_lf, f"[setup] command failed with exit code {src}\\n")
+                rc = src
+                break
+
+        if rc == 0 and isinstance(watch_drive, dict):
+            w_dir = str(watch_drive.get("watch_drive_dir") or "")
+            w_glob = str(watch_drive.get("match_glob") or "*")
+            w_cmd_tpl = str(watch_drive.get("on_file_command") or "")
+            w_res_dir = str(watch_drive.get("result_dir") or f"{job_dir}/results")
+            w_res_dst = str(watch_drive.get("result_drive_dest") or "")
+            w_poll = max(5.0, float(watch_drive.get("poll_interval_sec", 20.0) or 20.0))
+            w_idle_min = float(watch_drive.get("idle_exit_minutes", 15.0) or 15.0)
+            os.makedirs(w_res_dir, exist_ok=True)
+            inbox = f"{job_dir}/inbox"
+            os.makedirs(inbox, exist_ok=True)
+            seen = set()
+            last_work_ts = time.time()
+            _append_log_text(lf, extra_lf, f"[watch_drive] watching {w_dir} ({w_glob}) idle_exit={w_idle_min}m\\n")
+            while True:
+                lsr = subprocess.run(
+                    ["rclone", "lsf", w_dir, "--files-only", "--config", rclone_conf_vm],
+                    capture_output=True, text=True, timeout=60,
+                )
+                names = [ln.strip() for ln in (lsr.stdout or "").splitlines() if ln.strip() and fnmatch.fnmatch(ln.strip(), w_glob)]
+                new_names = [n for n in sorted(names) if n not in seen]
+                if new_names:
+                    last_work_ts = time.time()
+                    for name in new_names:
+                        seen.add(name)
+                        local_f = os.path.join(inbox, os.path.basename(name))
+                        stem = os.path.splitext(os.path.basename(name))[0]
+                        _append_log_text(lf, extra_lf, f"[watch_drive] pulling {name} -> {local_f}\\n")
+                        subprocess.run(
+                            ["rclone", "copyto", w_dir.rstrip("/") + "/" + name, local_f, "--config", rclone_conf_vm],
+                            check=True, timeout=300,
+                        )
+                        run_cmd = w_cmd_tpl.format(local_file=local_f, stem=stem, filename=os.path.basename(name))
+                        _append_log_text(lf, extra_lf, f"[watch_drive] running: {run_cmd}\\n")
+                        wp = subprocess.Popen(
+                            ["bash", "-lc", run_cmd],
+                            cwd=work_cwd or None,
+                            env=proc_env,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            text=True,
+                            bufsize=1,
+                        )
+                        cur_pid[0] = wp.pid
+                        for ch in iter(lambda: wp.stdout.read(256), ""):
+                            _append_log_text(lf, extra_lf, ch)
+                        wrc = wp.wait()
+                        _append_log_text(lf, extra_lf, f"[watch_drive] finished {name} rc={wrc}\\n")
+                        if w_res_dst and os.path.isdir(w_res_dir):
+                            subprocess.run(
+                                ["rclone", "copy", w_res_dir, w_res_dst, "--config", rclone_conf_vm],
+                                capture_output=True, text=True, timeout=180,
+                            )
+                elif (time.time() - last_work_ts) >= (w_idle_min * 60.0):
+                    _append_log_text(lf, extra_lf, f"[watch_drive] idle for {w_idle_min}m, exiting cleanly\\n")
+                    break
+                time.sleep(w_poll)
+        elif rc == 0 and script:
+            run_argv = ["bash", script, *s_args] if script_type == "bash" else [sys.executable, "-u", script, *s_args]
+            proc = subprocess.Popen(
+                run_argv,
+                cwd=work_cwd or None,
+                env=proc_env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            cur_pid[0] = proc.pid
+            for ch in iter(lambda: proc.stdout.read(256), ""):
+                _append_log_text(lf, extra_lf, ch)
+            rc = proc.wait()
 finally:
     if extra_lf is not None:
         extra_lf.close()
-rc = proc.wait()
+
 done_ev.set()
 th.join(timeout=2.0)
 sync_checkpoints(final=True)
@@ -2033,7 +3173,7 @@ cp, cc, l1 = cpu_stats()
 write_st({
     "job_id": job_id,
     "state": "completed" if rc == 0 else "failed",
-    "pid": proc.pid,
+    "pid": cur_pid[0],
     "cwd": work_cwd or None,
     "log_path": custom_log_p or log_p,
     "started_at": t0,
@@ -2048,14 +3188,21 @@ write_st({
     "last_drive_sync_ts": sync_state["last_drive_sync_ts"],
     "synced_file_count": sync_state["synced_file_count"],
 })
+mirror_job_meta_to_drive()
 '''
 
 
 def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     session = str(args["session"])
     raw_script = str(args.get("remote_script_path") or args.get("script_path") or "").strip()
-    if not raw_script:
-        raise ValueError("`script_path` (or `remote_script_path`) is required")
+    inline_script = str(args.get("inline_script") or "")
+    script_type = str(args.get("script_type") or "python").strip().lower()
+    setup_commands = [str(c) for c in (args.get("setup_commands") or []) if str(c).strip()]
+    sync_interval_sec = max(5.0, float(args.get("sync_interval_sec", 30.0) or 30.0))
+    watch_drive = args.get("watch_drive") if isinstance(args.get("watch_drive"), dict) else None
+
+    if not raw_script and not inline_script.strip() and not watch_drive:
+        raise ValueError("Provide at least one of `script_path`, `remote_script_path`, `inline_script`, or `watch_drive`")
 
     job_id = str(args.get("job_id") or f"job-{uuid.uuid4().hex[:8]}")
     script_args = [str(x) for x in (args.get("args") or [])]
@@ -2071,31 +3218,41 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
     clean_globs = [str(g) for g in (args.get("clean_globs") or [])]
 
     remote_dir = f"/content/.colab_jobs/{job_id}"
-    local_candidate = Path(raw_script).expanduser()
-    is_remote_script = bool(args.get("remote_script_path")) or (
-        not local_candidate.is_file() and raw_script.startswith("/content/")
-    )
-
     script_b64 = ""
-    if is_remote_script:
-        remote_script = raw_script
-        script_name = Path(raw_script).name
-    else:
-        if not local_candidate.is_file():
-            raise FileNotFoundError(f"Script not found: {local_candidate}")
-        script_name = local_candidate.name
+    is_remote_script = False
+
+    if inline_script.strip():
+        ext = ".sh" if script_type == "bash" else ".py"
+        script_name = f"inline_script{ext}"
         remote_script = f"{remote_dir}/{script_name}"
-        if local_candidate.stat().st_size <= 512 * 1024:
-            script_b64 = base64.b64encode(local_candidate.read_bytes()).decode("ascii")
+        script_b64 = base64.b64encode(inline_script.encode("utf-8")).decode("ascii")
+    elif raw_script:
+        local_candidate = Path(raw_script).expanduser()
+        is_remote_script = bool(args.get("remote_script_path")) or (
+            not local_candidate.is_file() and raw_script.startswith("/content/")
+        )
+        if is_remote_script:
+            remote_script = raw_script
+            script_name = Path(raw_script).name
         else:
-            _ensure_remote_dirs(session, [remote_dir])
-            res_up = _run_colab(["upload", "-s", session, str(local_candidate), remote_script], timeout=120)
-            if res_up.returncode != 0:
-                raise RuntimeError(f"Failed to upload script: {res_up.stderr or res_up.stdout}")
+            if not local_candidate.is_file():
+                raise FileNotFoundError(f"Script not found: {local_candidate}")
+            script_name = local_candidate.name
+            remote_script = f"{remote_dir}/{script_name}"
+            if local_candidate.stat().st_size <= 512 * 1024:
+                script_b64 = base64.b64encode(local_candidate.read_bytes()).decode("ascii")
+            else:
+                _ensure_remote_dirs(session, [remote_dir])
+                res_up = _run_colab(["upload", "-s", session, str(local_candidate), remote_script], timeout=120)
+                if res_up.returncode != 0:
+                    raise RuntimeError(f"Failed to upload script: {res_up.stderr or res_up.stdout}")
+    else:
+        script_name = "watch_drive"
+        remote_script = ""
 
     wrapper_src = build_detached_wrapper_source()
     env_map: dict[str, str] = {}
-    if sync_dir and drive_sync_dest:
+    if (sync_dir and drive_sync_dest) or drive_sync_dest or watch_drive:
         conf_path = _find_rclone_conf()
         if conf_path:
             env_map["RCLONE_CONF_B64"] = base64.b64encode(conf_path.read_bytes()).decode("ascii")
@@ -2115,6 +3272,10 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         f"sync_include = {sync_include!r}\n"
         f"work_cwd = {cwd!r}\n"
         f"custom_log_path = {custom_log_path!r}\n"
+        f"sync_interval_sec = {str(sync_interval_sec)!r}\n"
+        f"setup_commands = {setup_commands!r}\n"
+        f"script_type = {script_type!r}\n"
+        f"watch_drive = {watch_drive!r}\n"
         f"kill_pattern = {kill_existing_pattern!r}\n"
         f"kill_pids = {kill_pids!r}\n"
         f"clean_globs = {clean_globs!r}\n"
@@ -2123,7 +3284,7 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         "if script_b64:\n"
         "    with open(script, 'wb') as sf:\n"
         "        sf.write(base64.b64decode(script_b64))\n"
-        "elif is_remote and not os.path.isfile(script):\n"
+        "elif is_remote and script and not os.path.isfile(script):\n"
         "    sys.stderr.write(f'Remote script not found: {script}\\n')\n"
         "    sys.exit(2)\n"
         "killed = []\n"
@@ -2159,10 +3320,11 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         "        except OSError:\n"
         "            pass\n"
         "if os.environ.get('RCLONE_CONF_B64'):\n"
-        "    rc = Path('/root/.config/rclone/rclone.conf')\n"
-        "    rc.parent.mkdir(parents=True, exist_ok=True)\n"
-        "    rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
-        "    os.chmod(rc, 0o600)\n"
+        "    for rc_str in ('/root/.config/rclone/rclone.conf', '/content/rclone.conf'):\n"
+        "        rc = Path(rc_str)\n"
+        "        rc.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
+        "        os.chmod(rc, 0o600)\n"
         "    if not shutil.which('rclone'):\n"
         "        subprocess.run(['bash', '-c', 'apt-get update -qq && apt-get install -y -qq rclone >/dev/null'], check=False)\n"
         "wrapper = f'{job_dir}/_wrapper.py'\n"
@@ -2171,12 +3333,12 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         "env['PYTHONUNBUFFERED'] = '1'\n"
         "env['TQDM_MININTERVAL'] = '5'\n"
         "env.update(extra_env)\n"
-        "cmd = ['nohup', sys.executable, '-u', wrapper, job_dir, script, json.dumps(s_args), job_id, sync_dir, drive_sync_dest, json.dumps(sync_include), work_cwd, custom_log_path]\n"
+        "cmd = ['nohup', sys.executable, '-u', wrapper, job_dir, script, json.dumps(s_args), job_id, sync_dir, drive_sync_dest, json.dumps(sync_include), work_cwd, custom_log_path, sync_interval_sec, json.dumps(setup_commands), script_type, json.dumps(watch_drive) if watch_drive else '']\n"
         "p = subprocess.Popen(cmd, env=env, stdin=subprocess.DEVNULL, stdout=open(f'{job_dir}/nohup.out', 'w'), stderr=subprocess.STDOUT, start_new_session=True)\n"
         "print('DETACHED_PID:' + str(p.pid))\n"
         "if killed: print('KILLED_PIDS:' + json.dumps(killed))\n"
     )
-    res_ex, runner_used = _run_remote_python(session, runner_code, env_map=env_map, timeout=60)
+    res_ex, runner_used = _run_remote_python(session, runner_code, env_map=env_map, timeout=60, data_dir=data_dir)
     if res_ex.returncode != 0:
         raise RuntimeError(f"Detached launch failed: {res_ex.stderr or res_ex.stdout}")
 
@@ -2201,7 +3363,8 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         "job_id": job_id,
         "session": session,
         "script_name": script_name,
-        "remote_script": remote_script,
+        "script_type": script_type,
+        "remote_script": remote_script or None,
         "remote_dir": remote_dir,
         "cwd": cwd or None,
         "log_path": custom_log_path or f"{remote_dir}/job.log",
@@ -2212,6 +3375,8 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
         "auto_stop_vm": auto_stop_vm,
         "sync_dir": sync_dir or None,
         "drive_sync_dest": drive_sync_dest or None,
+        "sync_interval_sec": sync_interval_sec,
+        "watch_drive": bool(watch_drive),
         "started_at": time.time(),
     }
     jobs[job_id] = job_rec
@@ -2236,6 +3401,43 @@ def _fetch_session_telemetry(session: str) -> dict[str, Any] | None:
     return None
 
 
+def _poll_drive_fallback(drive_sync_dest: str, job_id: str, tail_lines: int) -> dict[str, Any] | None:
+    """When a VM is stopped/unreachable, pull final status.json + tail.txt from Drive."""
+    conf_path = _find_rclone_conf()
+    if not conf_path or not drive_sync_dest:
+        return None
+    meta_base = drive_sync_dest.rstrip("/") + f"/_colab_job/{job_id}"
+    try:
+        r_st = subprocess.run(
+            ["rclone", "cat", f"{meta_base}/status.json", "--config", str(conf_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if r_st.returncode != 0 or not r_st.stdout.strip():
+            return None
+        st_obj = json.loads(r_st.stdout)
+        tail: list[str] = []
+        r_tl = subprocess.run(
+            ["rclone", "cat", f"{meta_base}/tail.txt", "--config", str(conf_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=25,
+        )
+        if r_tl.returncode == 0 and r_tl.stdout:
+            lines = r_tl.stdout.splitlines()
+            tail = lines[-tail_lines:] if tail_lines > 0 else []
+        st_obj["tail_lines"] = tail
+        st_obj["tail_line"] = tail[-1] if tail else ""
+        st_obj["source"] = "drive_fallback"
+        st_obj["drive_meta_path"] = meta_base
+        return st_obj
+    except Exception:
+        return None
+
+
 def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     job_id = str(args.get("job_id") or "").strip()
     session = str(args.get("session") or "").strip()
@@ -2246,15 +3448,25 @@ def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     artifacts_dir = str(args.get("artifacts_dir") or "").strip()
 
     if job_id:
-        transfers = _read_json(data_dir / "transfer_jobs.json", {})
-        if isinstance(transfers, dict) and job_id in transfers and isinstance(transfers[job_id], dict):
-            rec = dict(transfers[job_id])
-            lp = Path(str(rec.get("log_file") or ""))
-            if lp.is_file() and tail_lines > 0:
-                rec["tail_lines"] = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-tail_lines:]
-            else:
-                rec["tail_lines"] = []
-            return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
+        for fname in ("transfer_jobs.json", "alloc_jobs.json", "shard_jobs.json", "watch_jobs.json"):
+            store = _read_json(data_dir / fname, {})
+            if isinstance(store, dict) and job_id in store and isinstance(store[job_id], dict):
+                rec = dict(store[job_id])
+                lp = Path(str(rec.get("log_file") or ""))
+                if lp.is_file() and tail_lines > 0:
+                    rec["tail_lines"] = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-tail_lines:]
+                elif "tail_lines" not in rec:
+                    rec["tail_lines"] = []
+                # Refresh alive state for watch/shard background PIDs
+                bg_pid = rec.get("pid")
+                if fname in {"shard_jobs.json", "watch_jobs.json"} and isinstance(bg_pid, int) and rec.get("state") == "running":
+                    try:
+                        os.kill(bg_pid, 0)
+                    except OSError:
+                        rec["state"] = "finished"
+                        store[job_id] = rec
+                        _write_json(data_dir / fname, store)
+                return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
 
     # Auto-resolve latest detached job if neither job_id nor ad-hoc inspection args were passed
     if not job_id and session and not (log_path or pid_arg is not None or process_pattern or artifacts_dir):
@@ -2271,6 +3483,40 @@ def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
             raise ValueError("Provide `job_id` or `session` (with optional `log_path`, `pid`, `process_pattern`, `artifacts_dir`)")
         if not (log_path or pid_arg is not None or process_pattern or artifacts_dir):
             raise ValueError("No tracked job found for session; pass `job_id`, `log_path`, `pid`, `process_pattern`, or `artifacts_dir`")
+
+        # Pure HTTP REST fast-path when no process inspection is requested and paths are under /content
+        if pid_arg is None and not process_pattern:
+            rest_ok = True
+            rest_out: dict[str, Any] = {"session": session, "mode": "adhoc", "transport": "rest", "log_path": log_path or None, "tail_lines": [], "artifacts": [], "matched_processes": []}
+            if log_path:
+                raw_b = _rest_download_bytes(data_dir, session, log_path, timeout=12.0)
+                if raw_b is None:
+                    rest_ok = False
+                else:
+                    lines = raw_b.decode("utf-8", errors="replace").replace("\r", "\n").splitlines()
+                    rest_out["tail_lines"] = lines[-tail_lines:] if tail_lines > 0 else []
+                    rest_out["tail_line"] = rest_out["tail_lines"][-1] if rest_out["tail_lines"] else ""
+                    rest_out["log_size_bytes"] = len(raw_b)
+            if rest_ok and artifacts_dir:
+                try:
+                    dir_obj = _rest_contents_request(data_dir, session, artifacts_dir, method="GET", content=1, timeout=10.0)
+                except Exception:
+                    dir_obj = None
+                if isinstance(dir_obj, dict) and dir_obj.get("type") == "directory":
+                    items = []
+                    for ent in dir_obj.get("content") or []:
+                        if isinstance(ent, dict) and ent.get("type") != "directory":
+                            rel_p = str(ent.get("path") or "").lstrip("/")
+                            items.append({"name": ent.get("name"), "path": f"/content/{rel_p}", "size_bytes": ent.get("size"), "last_modified": ent.get("last_modified")})
+                    rest_out["artifacts"] = items[:50]
+                else:
+                    rest_ok = False
+            if rest_ok:
+                telem = _fetch_session_telemetry(session)
+                if telem:
+                    rest_out["telemetry"] = telem
+                rest_out["state"] = "idle"
+                return {"content": [{"type": "text", "text": json.dumps(rest_out, indent=2)}], "structuredContent": rest_out}
 
         inspect_py = (
             "import json, os, subprocess, time\n"
@@ -2329,7 +3575,7 @@ def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
             "except Exception: pass\n"
             "print('POLL_ADHOC_JSON:' + json.dumps(out))\n"
         )
-        res, _ = _run_remote_python(session, inspect_py, timeout=25)
+        res, _ = _run_remote_python(session, inspect_py, timeout=25, data_dir=data_dir)
         if res.returncode != 0:
             out = {"session": session, "state": "vm_unreachable", "detail": (res.stderr or res.stdout).strip()[:240]}
             return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
@@ -2348,70 +3594,113 @@ def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
             parsed["telemetry"] = telem
         return {"content": [{"type": "text", "text": json.dumps(parsed, indent=2)}], "structuredContent": parsed}
 
-    if not session:
-        jobs = _read_json(data_dir / "detached_jobs.json", {})
-        if isinstance(jobs, dict) and isinstance(jobs.get(job_id), dict):
-            session = str(jobs[job_id].get("session") or "")
-    if not session:
+    jobs = _read_json(data_dir / "detached_jobs.json", {})
+    tracked_rec = jobs.get(job_id) if isinstance(jobs, dict) and isinstance(jobs.get(job_id), dict) else {}
+    if not session and tracked_rec:
+        session = str(tracked_rec.get("session") or "")
+    drive_sync_dest = str(tracked_rec.get("drive_sync_dest") or "") if tracked_rec else ""
+    if not session and not drive_sync_dest:
         raise ValueError("`session` is required when polling a remote Colab job")
 
-    tmp_dir = Path(tempfile.mkdtemp(prefix="colab_poll_"))
-    try:
-        st_local = tmp_dir / "status.json"
-        log_local = tmp_dir / "job.log"
-        r_st = _run_colab(["download", "-s", session, f"/content/.colab_jobs/{job_id}/status.json", str(st_local)], timeout=30)
-        if r_st.returncode != 0 or not st_local.is_file():
-            out = {"job_id": job_id, "session": session, "state": "vm_unreachable", "detail": (r_st.stderr or r_st.stdout).strip()}
-            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+    remote_st = f"/content/.colab_jobs/{job_id}/status.json"
+    remote_tail = f"/content/.colab_jobs/{job_id}/tail.txt"
+    remote_log = f"/content/.colab_jobs/{job_id}/job.log"
 
-        st_obj = json.loads(st_local.read_text(encoding="utf-8"))
-        tail: list[str] = []
-        r_lg = _run_colab(["download", "-s", session, f"/content/.colab_jobs/{job_id}/job.log", str(log_local)], timeout=30)
-        if r_lg.returncode == 0 and log_local.is_file():
-            lines = log_local.read_text(encoding="utf-8", errors="replace").splitlines()
-            tail = lines[-tail_lines:] if tail_lines > 0 else []
+    st_obj: dict[str, Any] | None = None
+    tail: list[str] = []
+    transport = "rest"
 
-        st_obj["session"] = session
-        st_obj["tail_lines"] = tail
-        st_obj["tail_line"] = tail[-1] if tail else ""
-        telem = _fetch_session_telemetry(session)
-        if telem:
-            st_obj["telemetry"] = telem
+    # 1. Pure HTTP REST fast-path (zero WebSocket, O(1) tail.txt)
+    if session:
+        st_bytes = _rest_download_bytes(data_dir, session, remote_st, timeout=12.0)
+        if st_bytes:
+            try:
+                st_obj = json.loads(st_bytes.decode("utf-8", errors="replace"))
+                tl_bytes = _rest_download_bytes(data_dir, session, remote_tail, timeout=10.0)
+                if tl_bytes is None:
+                    tl_bytes = _rest_download_bytes(data_dir, session, remote_log, timeout=15.0)
+                if tl_bytes:
+                    lines = tl_bytes.decode("utf-8", errors="replace").splitlines()
+                    tail = lines[-tail_lines:] if tail_lines > 0 else []
+            except Exception:
+                st_obj = None
 
-        jobs = _read_json(data_dir / "detached_jobs.json", {})
-        if isinstance(jobs, dict) and job_id in jobs:
-            jobs[job_id].update(
-                {
-                    "state": st_obj.get("state", "running"),
-                    "gpu_util": st_obj.get("gpu_util"),
-                    "vram_used": st_obj.get("vram_used"),
-                    "cpu_pct": st_obj.get("cpu_pct"),
-                    "cpu_count": st_obj.get("cpu_count"),
-                    "load_1m": st_obj.get("load_1m"),
-                    "exit_code": st_obj.get("exit_code"),
-                    "tail_line": st_obj.get("tail_line", ""),
-                }
-            )
-            _write_json(data_dir / "detached_jobs.json", jobs)
-        if st_obj.get("cpu_pct") is not None:
-            _record_vm_cpu_telemetry(
-                data_dir,
-                session,
-                {
-                    "cpu_pct": st_obj.get("cpu_pct"),
-                    "cpu_count": st_obj.get("cpu_count"),
-                    "load_1m": st_obj.get("load_1m"),
-                    "sampled_at": st_obj.get("heartbeat_ts") or time.time(),
-                    "source": "detached_job",
-                },
-            )
+    # 2. Fallback to `colab download` (prefers tail.txt over full job.log)
+    if st_obj is None and session:
+        transport = "colab_download"
+        tmp_dir = Path(tempfile.mkdtemp(prefix="colab_poll_"))
+        try:
+            st_local = tmp_dir / "status.json"
+            tail_local = tmp_dir / "tail.txt"
+            log_local = tmp_dir / "job.log"
+            r_st = _run_colab(["download", "-s", session, remote_st, str(st_local)], timeout=30)
+            if r_st.returncode == 0 and st_local.is_file():
+                st_obj = json.loads(st_local.read_text(encoding="utf-8"))
+                r_tl = _run_colab(["download", "-s", session, remote_tail, str(tail_local)], timeout=20)
+                if r_tl.returncode == 0 and tail_local.is_file():
+                    lines = tail_local.read_text(encoding="utf-8", errors="replace").splitlines()
+                    tail = lines[-tail_lines:] if tail_lines > 0 else []
+                else:
+                    r_lg = _run_colab(["download", "-s", session, remote_log, str(log_local)], timeout=30)
+                    if r_lg.returncode == 0 and log_local.is_file():
+                        lines = log_local.read_text(encoding="utf-8", errors="replace").splitlines()
+                        tail = lines[-tail_lines:] if tail_lines > 0 else []
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
 
-        return {"content": [{"type": "text", "text": json.dumps(st_obj, indent=2)}], "structuredContent": st_obj}
-    finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+    # 3. Post-teardown Drive fallback if VM is stopped/unreachable
+    if st_obj is None and drive_sync_dest:
+        fb = _poll_drive_fallback(drive_sync_dest, job_id, tail_lines)
+        if fb is not None:
+            fb["session"] = session
+            if isinstance(jobs, dict) and job_id in jobs:
+                jobs[job_id].update({"state": fb.get("state", "completed"), "exit_code": fb.get("exit_code"), "tail_line": fb.get("tail_line", "")})
+                _write_json(data_dir / "detached_jobs.json", jobs)
+            return {"content": [{"type": "text", "text": json.dumps(fb, indent=2)}], "structuredContent": fb}
+
+    if st_obj is None:
+        out = {"job_id": job_id, "session": session, "state": "vm_unreachable", "detail": "Unable to read status.json from VM or Drive"}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    st_obj["session"] = session
+    st_obj["transport"] = transport
+    st_obj["tail_lines"] = tail
+    st_obj["tail_line"] = tail[-1] if tail else ""
+    telem = _fetch_session_telemetry(session)
+    if telem:
+        st_obj["telemetry"] = telem
+
+    if isinstance(jobs, dict) and job_id in jobs:
+        jobs[job_id].update(
+            {
+                "state": st_obj.get("state", "running"),
+                "gpu_util": st_obj.get("gpu_util"),
+                "vram_used": st_obj.get("vram_used"),
+                "cpu_pct": st_obj.get("cpu_pct"),
+                "cpu_count": st_obj.get("cpu_count"),
+                "load_1m": st_obj.get("load_1m"),
+                "exit_code": st_obj.get("exit_code"),
+                "tail_line": st_obj.get("tail_line", ""),
+            }
+        )
+        _write_json(data_dir / "detached_jobs.json", jobs)
+    if st_obj.get("cpu_pct") is not None:
+        _record_vm_cpu_telemetry(
+            data_dir,
+            session,
+            {
+                "cpu_pct": st_obj.get("cpu_pct"),
+                "cpu_count": st_obj.get("cpu_count"),
+                "load_1m": st_obj.get("load_1m"),
+                "sampled_at": st_obj.get("heartbeat_ts") or time.time(),
+                "source": "detached_job",
+            },
+        )
+
+    return {"content": [{"type": "text", "text": json.dumps(st_obj, indent=2)}], "structuredContent": st_obj}
 
 
-def tool_colab_exec(_data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+def tool_colab_exec(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     session = str(args["session"]).strip()
     command = str(args.get("command") or "").strip()
     python_code = str(args.get("python_code") or "")
@@ -2480,17 +3769,14 @@ def tool_colab_exec(_data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     t0 = time.monotonic()
     prefer_ssh = runner == "ssh"
     try:
-        if runner == "kernel":
-            res = subprocess.run(
-                [_resolve_colab_bin(), "exec", "-s", session],
-                input=exec_py,
-                capture_output=True,
-                text=True,
-                timeout=timeout_sec,
-            )
-            runner_used = "kernel"
-        else:
-            res, runner_used = _run_remote_python(session, exec_py, timeout=timeout_sec, prefer_ssh=prefer_ssh)
+        res, runner_used = _run_remote_python(
+            session,
+            exec_py,
+            timeout=timeout_sec,
+            prefer_ssh=prefer_ssh,
+            data_dir=data_dir,
+            kernel_only=(runner == "kernel"),
+        )
     except subprocess.TimeoutExpired:
         raise RuntimeError(
             f"Command timed out after {timeout_sec:.0f}s on {session}; use colab_launch_detached for long jobs."
@@ -2542,7 +3828,7 @@ def tool_colab_reset_vram(_data_dir: Path, args: dict[str, Any]) -> dict[str, An
         "except Exception: pass\n"
         "print('VRAM_RESET:' + json.dumps(out))\n"
     )
-    res = subprocess.run([_resolve_colab_bin(), "exec", "-s", session], input=code, capture_output=True, text=True, timeout=60)
+    res, _ = _run_remote_python(session, code, timeout=60, kernel_only=True)
     if res.returncode != 0:
         raise RuntimeError(res.stderr or res.stdout)
     out: dict[str, Any] = {"session": session, "cleared": True}
@@ -2563,12 +3849,14 @@ def tool_colab_keep_warm(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
     if clear:
         leases.pop(session, None)
         _write_json(data_dir / "kept_sessions.json", leases)
+        _invalidate_status_cache()
         out = {"session": session, "leased": False}
         return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
     expires_at = time.time() + minutes * 60.0
     leases[session] = {"session": session, "minutes": minutes, "expires_at": expires_at, "reason": reason}
     _write_json(data_dir / "kept_sessions.json", leases)
+    _invalidate_status_cache()
     keepalive = _ensure_keepalive_daemon(data_dir)
     out = {
         "session": session,
@@ -2614,6 +3902,7 @@ def tool_colab_stop_all(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
             stopped.append(f"untracked:{ep}")
 
     _write_json(data_dir / "kept_sessions.json", leases)
+    _invalidate_status_cache()
     usage = _parse_usage(data_dir)
     out = {"stopped": stopped, "usage": usage}
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
@@ -2646,6 +3935,731 @@ def tool_colab_wakeup_alarm(_data_dir: Path, args: dict[str, Any]) -> dict[str, 
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
 
+def tool_colab_fs(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    session = str(args["session"]).strip()
+    action = str(args["action"]).strip().lower()
+    path = str(args.get("path") or "/content").strip()
+    pattern = str(args.get("pattern") or "").strip()
+    tail_lines = int(args.get("tail_lines", 100) or 100)
+    max_bytes = int(args.get("max_bytes", 65536) or 65536)
+    recursive = bool(args.get("recursive", False))
+
+    if action == "ls":
+        try:
+            obj = _rest_contents_request(data_dir, session, path, method="GET", content=1, timeout=10.0)
+        except FileNotFoundError:
+            raise
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("type") == "directory":
+            entries = [
+                {
+                    "name": e.get("name"),
+                    "path": "/content/" + str(e.get("path") or "").lstrip("/"),
+                    "type": e.get("type"),
+                    "size": e.get("size"),
+                    "last_modified": e.get("last_modified"),
+                }
+                for e in (obj.get("content") or [])
+                if isinstance(e, dict)
+            ]
+            out = {"session": session, "action": "ls", "path": path, "transport": "rest", "count": len(entries), "entries": entries}
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        py = (
+            "import json, os\n"
+            f"p = {path!r}\n"
+            "entries = []\n"
+            "for fn in sorted(os.listdir(p)):\n"
+            "    fp = os.path.join(p, fn)\n"
+            "    st = os.stat(fp)\n"
+            "    entries.append({'name': fn, 'path': fp, 'type': 'directory' if os.path.isdir(fp) else 'file', 'size': st.st_size, 'mtime': st.st_mtime})\n"
+            "print('FS_JSON:' + json.dumps(entries))\n"
+        )
+        res, runner = _run_remote_python(session, py, timeout=25, data_dir=data_dir)
+        if res.returncode != 0:
+            raise RuntimeError(f"colab_fs ls failed: {(res.stderr or res.stdout).strip()[:240]}")
+        entries = []
+        for ln in (res.stdout or "").splitlines():
+            if ln.startswith("FS_JSON:"):
+                entries = json.loads(ln.split("FS_JSON:", 1)[1])
+                break
+        out = {"session": session, "action": "ls", "path": path, "transport": runner, "count": len(entries), "entries": entries}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "stat":
+        try:
+            obj = _rest_contents_request(data_dir, session, path, method="GET", content=0, timeout=10.0)
+        except FileNotFoundError:
+            raise
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("name") is not None:
+            out = {
+                "session": session,
+                "action": "stat",
+                "path": path,
+                "transport": "rest",
+                "exists": True,
+                "name": obj.get("name"),
+                "type": obj.get("type"),
+                "size": obj.get("size"),
+                "last_modified": obj.get("last_modified"),
+            }
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        py = (
+            "import json, os\n"
+            f"p = {path!r}\n"
+            "if not os.path.exists(p): print('FS_JSON:' + json.dumps({'exists': False}))\n"
+            "else:\n"
+            "    st = os.stat(p)\n"
+            "    print('FS_JSON:' + json.dumps({'exists': True, 'name': os.path.basename(p), 'type': 'directory' if os.path.isdir(p) else 'file', 'size': st.st_size, 'mtime': st.st_mtime}))\n"
+        )
+        res, runner = _run_remote_python(session, py, timeout=20, data_dir=data_dir)
+        if res.returncode != 0:
+            raise RuntimeError(f"colab_fs stat failed: {(res.stderr or res.stdout).strip()[:240]}")
+        meta: dict[str, Any] = {"exists": False}
+        for ln in (res.stdout or "").splitlines():
+            if ln.startswith("FS_JSON:"):
+                meta = json.loads(ln.split("FS_JSON:", 1)[1])
+                break
+        out = {"session": session, "action": "stat", "path": path, "transport": runner, **meta}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action in {"read_text", "read_tail", "read_json"}:
+        raw_b = _rest_download_bytes(data_dir, session, path, timeout=15.0)
+        transport = "rest"
+        if raw_b is None:
+            py = (
+                "import base64, os\n"
+                f"p = {path!r}\n"
+                f"mb = {max_bytes!r}\n"
+                f"is_tail = {action == 'read_tail'!r}\n"
+                "sz = os.path.getsize(p)\n"
+                "with open(p, 'rb') as f:\n"
+                "    if is_tail and sz > mb: f.seek(-mb, os.SEEK_END)\n"
+                "    data = f.read(mb if not is_tail else mb)\n"
+                "print('FS_B64:' + base64.b64encode(data).decode('ascii'))\n"
+            )
+            res, transport = _run_remote_python(session, py, timeout=25, data_dir=data_dir)
+            if res.returncode != 0:
+                raise RuntimeError(f"colab_fs {action} failed: {(res.stderr or res.stdout).strip()[:240]}")
+            for ln in (res.stdout or "").splitlines():
+                if ln.startswith("FS_B64:"):
+                    raw_b = base64.b64decode(ln.split("FS_B64:", 1)[1].strip())
+                    break
+            if raw_b is None:
+                raise FileNotFoundError(f"Unable to read remote file: {path}")
+
+        if action == "read_json":
+            parsed = json.loads(raw_b.decode("utf-8", errors="replace"))
+            out = {"session": session, "action": "read_json", "path": path, "transport": transport, "bytes": len(raw_b), "data": parsed}
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+        text = raw_b[-max_bytes:].decode("utf-8", errors="replace") if action == "read_tail" else raw_b[:max_bytes].decode("utf-8", errors="replace")
+        if action == "read_tail":
+            lines = text.replace("\r", "\n").splitlines()
+            tailed = lines[-tail_lines:] if tail_lines > 0 else []
+            out = {
+                "session": session,
+                "action": "read_tail",
+                "path": path,
+                "transport": transport,
+                "bytes": len(raw_b),
+                "lines": tailed,
+                "text": "\n".join(tailed),
+            }
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+        out = {
+            "session": session,
+            "action": "read_text",
+            "path": path,
+            "transport": transport,
+            "bytes": len(raw_b),
+            "truncated": len(raw_b) > max_bytes,
+            "text": text,
+        }
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "mkdir":
+        try:
+            obj = _rest_contents_request(data_dir, session, path, method="PUT", body={"type": "directory"}, timeout=10.0)
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("type") == "directory":
+            out = {"session": session, "action": "mkdir", "path": path, "transport": "rest", "ok": True}
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        _ensure_remote_dirs(session, [path])
+        out = {"session": session, "action": "mkdir", "path": path, "transport": "remote_python", "ok": True}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "rm":
+        try:
+            obj = _rest_contents_request(data_dir, session, path, method="DELETE", timeout=10.0)
+        except FileNotFoundError:
+            obj = {"ok": True, "already_absent": True}
+        except Exception:
+            obj = None
+        if isinstance(obj, dict) and obj.get("ok"):
+            out = {"session": session, "action": "rm", "path": path, "transport": "rest", "deleted": True}
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        py = (
+            "import os, shutil\n"
+            f"p = {path!r}\n"
+            f"rec = {recursive!r}\n"
+            "if os.path.isdir(p) and rec: shutil.rmtree(p)\n"
+            "elif os.path.isdir(p): os.rmdir(p)\n"
+            "elif os.path.exists(p) or os.path.islink(p): os.unlink(p)\n"
+            "print('RM_OK')\n"
+        )
+        res, runner = _run_remote_python(session, py, timeout=25, data_dir=data_dir)
+        if res.returncode != 0:
+            raise RuntimeError(f"colab_fs rm failed: {(res.stderr or res.stdout).strip()[:240]}")
+        out = {"session": session, "action": "rm", "path": path, "transport": runner, "deleted": True}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "glob":
+        glob_pat = pattern or path
+        if not glob_pat.startswith("/") and path:
+            glob_pat = path.rstrip("/") + "/" + glob_pat.lstrip("/")
+        matched = _rest_glob_content(data_dir, session, glob_pat)
+        transport = "rest"
+        if matched is None:
+            py = f"import glob, json\nprint('FS_JSON:' + json.dumps(sorted(glob.glob({glob_pat!r}, recursive=True))))\n"
+            res, transport = _run_remote_python(session, py, timeout=25, data_dir=data_dir)
+            if res.returncode != 0:
+                raise RuntimeError(f"colab_fs glob failed: {(res.stderr or res.stdout).strip()[:240]}")
+            matched = []
+            for ln in (res.stdout or "").splitlines():
+                if ln.startswith("FS_JSON:"):
+                    matched = json.loads(ln.split("FS_JSON:", 1)[1])
+                    break
+        out = {"session": session, "action": "glob", "pattern": glob_pat, "transport": transport, "count": len(matched), "matches": matched}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    raise ValueError(f"Unsupported colab_fs action: {action!r}")
+
+
+def tool_colab_status(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    include_telemetry = bool(args.get("include_telemetry", False))
+    reconcile_orphans = bool(args.get("reconcile_orphans", False))
+    unassign_orphans = bool(args.get("unassign_orphans", False))
+    adopt_orphan_as = str(args.get("adopt_orphan_as") or "").strip()
+    refresh_tokens = bool(args.get("refresh_tokens", False))
+    force_refresh = bool(args.get("force_refresh", False))
+
+    snap = _collect_status_snapshot(
+        data_dir,
+        include_telemetry=include_telemetry,
+        include_alarm=False,
+        force_refresh=force_refresh or reconcile_orphans,
+        refresh_tokens=refresh_tokens,
+    )
+
+    reconciled: dict[str, Any] = {"unassigned": [], "adopted": None}
+    if reconcile_orphans and snap["orphans"]:
+        if adopt_orphan_as:
+            first = snap["orphans"][0]
+            reconciled["adopted"] = _adopt_endpoint_into_sessions(
+                data_dir,
+                adopt_orphan_as,
+                str(first["endpoint"]),
+                accelerator=str(first.get("accelerator") or "NONE"),
+                machine_shape=str(first.get("machine_shape") or "STANDARD"),
+            )
+            remaining = snap["orphans"][1:]
+        else:
+            remaining = snap["orphans"]
+        if unassign_orphans:
+            for orph in remaining:
+                ep = str(orph.get("endpoint") or "")
+                if ep:
+                    _unassign_endpoint(ep)
+                    reconciled["unassigned"].append(ep)
+            _invalidate_status_cache()
+        if reconciled["adopted"] or reconciled["unassigned"]:
+            snap = _collect_status_snapshot(
+                data_dir,
+                include_telemetry=include_telemetry,
+                include_alarm=False,
+                force_refresh=True,
+                refresh_tokens=False,
+            )
+
+    usage = snap["usage"]
+    out = {
+        "balance": usage.get("balance"),
+        "rate_hourly": usage.get("rate_hourly"),
+        "active_assignments": usage.get("active_assignments"),
+        "stale": usage.get("stale", False),
+        "token_expires_in_min": snap["token_expires_in_min"],
+        "sessions": snap["sessions"],
+        "orphans": snap["orphans"],
+        "detached_jobs": snap["jobs"],
+        "transfers": snap["transfers"],
+        "allocations": snap["allocations"],
+        "shards": snap["shards"],
+        "watches": snap["watches"],
+        "leases": snap["leases"],
+        "keepalive": snap["keepalive"],
+    }
+    if reconcile_orphans:
+        out["reconciled"] = reconciled
+    return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+
+def tool_colab_bootstrap(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    session = str(args["session"]).strip()
+    apt_packages = [str(p).strip() for p in (args.get("apt_packages") or []) if str(p).strip()]
+    pip_packages = [str(p).strip() for p in (args.get("pip_packages") or []) if str(p).strip()]
+    rclone_config = bool(args.get("rclone_config", True))
+    rclone_conf_arg = str(args.get("rclone_conf") or "").strip()
+    forward_env_keys = [str(k).strip() for k in (args.get("forward_env_keys") or []) if str(k).strip()]
+    drive_pulls = list(args.get("drive_pulls") or [])
+    post_commands = [str(c).strip() for c in (args.get("post_commands") or []) if str(c).strip()]
+    verify_bins = [str(b).strip() for b in (args.get("verify_bins") or []) if str(b).strip()]
+    detached = bool(args.get("detached", True))
+    job_id = str(args.get("job_id") or f"boot-{uuid.uuid4().hex[:8]}")
+
+    env_map: dict[str, str] = {}
+    if rclone_config or drive_pulls:
+        conf_path = _find_rclone_conf(rclone_conf_arg)
+        if not conf_path:
+            raise FileNotFoundError("No rclone.conf found for colab_bootstrap")
+        env_map["RCLONE_CONF_B64"] = base64.b64encode(conf_path.read_bytes()).decode("ascii")
+    forwarded: list[str] = []
+    for k in forward_env_keys:
+        val = _read_env_secret(k)
+        if val:
+            env_map[k] = val
+            forwarded.append(k)
+
+    boot_script = (
+        "import base64, json, os, shutil, subprocess, sys\n"
+        "from pathlib import Path\n"
+        f"apt_pkgs = {apt_packages!r}\n"
+        f"pip_pkgs = {pip_packages!r}\n"
+        f"drive_pulls = {drive_pulls!r}\n"
+        f"post_cmds = {post_commands!r}\n"
+        f"verify_bins = {verify_bins!r}\n"
+        "if os.environ.get('RCLONE_CONF_B64'):\n"
+        "    for p_str in ('/root/.config/rclone/rclone.conf', '/content/rclone.conf'):\n"
+        "        rc = Path(p_str)\n"
+        "        rc.parent.mkdir(parents=True, exist_ok=True)\n"
+        "        rc.write_bytes(base64.b64decode(os.environ['RCLONE_CONF_B64']))\n"
+        "        os.chmod(rc, 0o600)\n"
+        "    print('[bootstrap] wrote rclone.conf', flush=True)\n"
+        "if drive_pulls and 'rclone' not in apt_pkgs and not shutil.which('rclone'):\n"
+        "    apt_pkgs = ['rclone'] + list(apt_pkgs)\n"
+        "if apt_pkgs:\n"
+        "    print(f'[bootstrap] apt-get install {apt_pkgs}', flush=True)\n"
+        "    subprocess.run(['bash', '-lc', 'apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq ' + ' '.join(apt_pkgs)], check=True)\n"
+        "if pip_pkgs:\n"
+        "    print(f'[bootstrap] pip install {pip_pkgs}', flush=True)\n"
+        "    subprocess.run([sys.executable, '-m', 'pip', 'install', '-q', *pip_pkgs], check=True)\n"
+        "for item in drive_pulls:\n"
+        "    src = str(item['source'])\n"
+        "    dst = str(item['dest'])\n"
+        "    ext = bool(item.get('extract', False))\n"
+        "    ext_dir = str(item.get('extract_dir') or dst)\n"
+        "    excludes = list(item.get('exclude') or [])\n"
+        "    src_leaf = src.rstrip('/').rsplit('/', 1)[-1]\n"
+        "    dst_leaf = dst.rstrip('/').rsplit('/', 1)[-1]\n"
+        "    is_single = (not dst.endswith('/')) and ('.' in src_leaf) and (src_leaf == dst_leaf or '.' in dst_leaf)\n"
+        "    print(f'[bootstrap] drive_pull {src} -> {dst}', flush=True)\n"
+        "    if is_single:\n"
+        "        os.makedirs(os.path.dirname(dst) or '/content', exist_ok=True)\n"
+        "        subprocess.run(['rclone', 'copyto', src, dst, '--config', '/root/.config/rclone/rclone.conf', '--drive-chunk-size', '128M'], check=True)\n"
+        "        targets = [dst]\n"
+        "    else:\n"
+        "        os.makedirs(dst, exist_ok=True)\n"
+        "        cmd = ['rclone', 'copy', src, dst, '--config', '/root/.config/rclone/rclone.conf', '--transfers', '8', '--drive-chunk-size', '128M']\n"
+        "        for ex in excludes: cmd.extend(['--exclude', str(ex)])\n"
+        "        subprocess.run(cmd, check=True)\n"
+        "        targets = [os.path.join(r, fn) for r, _d, fs in os.walk(dst) for fn in fs]\n"
+        "    if ext:\n"
+        "        os.makedirs(ext_dir, exist_ok=True)\n"
+        "        for tp in targets:\n"
+        "            if tp.lower().endswith(('.tar', '.tar.gz', '.tgz')):\n"
+        "                subprocess.run(['tar', '-xf', tp, '-C', ext_dir], check=True)\n"
+        "for pc in post_cmds:\n"
+        "    print(f'[bootstrap] post_command: {pc}', flush=True)\n"
+        "    subprocess.run(['bash', '-lc', pc], check=True)\n"
+        "verified = {b: bool(shutil.which(b)) for b in verify_bins}\n"
+        "missing = [b for b, ok in verified.items() if not ok]\n"
+        "print('BOOTSTRAP_JSON:' + json.dumps({'ok': not missing, 'verified_bins': verified, 'missing_bins': missing}), flush=True)\n"
+        "if missing: sys.exit(1)\n"
+    )
+
+    if detached:
+        res = tool_colab_launch_detached(
+            data_dir,
+            {
+                "session": session,
+                "inline_script": boot_script,
+                "script_type": "python",
+                "env": env_map,
+                "job_id": job_id,
+            },
+        )
+        out = dict(res["structuredContent"])
+        out["bootstrap"] = True
+        out["detached"] = True
+        out["forwarded_env_keys"] = forwarded
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    res_ex, runner_used = _run_remote_python(session, boot_script, env_map=env_map, timeout=120, data_dir=data_dir)
+    if res_ex.returncode != 0:
+        raise RuntimeError(f"colab_bootstrap failed: {(res_ex.stderr or res_ex.stdout).strip()[:400]}")
+    meta: dict[str, Any] = {"ok": True}
+    for ln in (res_ex.stdout or "").splitlines():
+        if ln.startswith("BOOTSTRAP_JSON:"):
+            meta = json.loads(ln.split("BOOTSTRAP_JSON:", 1)[1])
+            break
+    out = {
+        "session": session,
+        "bootstrap": True,
+        "detached": False,
+        "runner_used": runner_used,
+        "forwarded_env_keys": forwarded,
+        **meta,
+    }
+    return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+
+def tool_colab_watch(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args["action"]).strip().lower()
+    watch_id = str(args.get("watch_id") or "").strip()
+    store_path = data_dir / "watch_jobs.json"
+    watches = _read_json(store_path, {})
+    if not isinstance(watches, dict):
+        watches = {}
+
+    if action == "status":
+        if watch_id:
+            rec = watches.get(watch_id)
+            if not isinstance(rec, dict):
+                raise FileNotFoundError(f"Unknown watch_id: {watch_id}")
+            rec = dict(rec)
+            pid = rec.get("pid")
+            if isinstance(pid, int) and rec.get("state") == "running":
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    rec["state"] = "finished"
+                    watches[watch_id] = rec
+                    _write_json(store_path, watches)
+            lp = Path(str(rec.get("log_file") or ""))
+            rec["tail_lines"] = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:] if lp.is_file() else []
+            return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
+        items = []
+        dirty = False
+        for wid, r in watches.items():
+            if not isinstance(r, dict):
+                continue
+            r_copy = dict(r)
+            pid = r_copy.get("pid")
+            if isinstance(pid, int) and r_copy.get("state") == "running":
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    r_copy["state"] = "finished"
+                    watches[wid] = r_copy
+                    dirty = True
+            items.append(r_copy)
+        if dirty:
+            _write_json(store_path, watches)
+        out = {"action": "status", "count": len(items), "watches": items}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "stop":
+        stopped: list[str] = []
+        targets = [watch_id] if watch_id else list(watches.keys())
+        for wid in targets:
+            rec = watches.get(wid)
+            if not isinstance(rec, dict):
+                continue
+            pid = rec.get("pid")
+            if isinstance(pid, int):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            rec["state"] = "stopped"
+            rec["stopped_at"] = time.time()
+            watches[wid] = rec
+            stopped.append(wid)
+        _write_json(store_path, watches)
+        out = {"action": "stop", "stopped": stopped}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "start":
+        wd_script = _plugin_root() / "scripts" / "colab_watchdog.py"
+        if not wd_script.is_file():
+            raise FileNotFoundError(f"Missing watchdog script: {wd_script}")
+        session = str(args.get("session") or "").strip()
+        job_id = str(args.get("job_id") or "").strip()
+        log_path = str(args.get("log_path") or "").strip()
+        drive_watch_path = str(args.get("drive_watch_path") or "").strip()
+        drive_expected_glob = str(args.get("drive_expected_glob") or "*").strip()
+        if not log_path and not (session and job_id) and not drive_watch_path:
+            raise ValueError("Provide `log_path`, `session` + `job_id`, or `drive_watch_path` for colab_watch(action='start')")
+
+        wid = watch_id or f"watch-{uuid.uuid4().hex[:8]}"
+        watch_dir = data_dir / "watches"
+        watch_dir.mkdir(parents=True, exist_ok=True)
+        log_file = watch_dir / f"{wid}.log"
+
+        cmd = [
+            sys.executable,
+            "-B",
+            str(wd_script),
+            "--poll-sec",
+            str(float(args.get("poll_sec", 20.0) or 20.0)),
+            "--max-stall-sec",
+            str(float(args.get("max_stall_sec", 900.0) or 900.0)),
+            "--max-runtime-sec",
+            str(float(args.get("max_runtime_sec", 3300.0) or 3300.0)),
+            "--done-marker",
+            str(args.get("done_marker") or "DONE:"),
+        ]
+        if log_path:
+            cmd.extend(["--log-file", log_path])
+        if session:
+            cmd.extend(["--session", session])
+        if job_id:
+            cmd.extend(["--job-id", job_id])
+        if drive_watch_path:
+            cmd.extend(["--drive-watch-path", drive_watch_path, "--drive-expected-glob", drive_expected_glob])
+            rc = _find_rclone_conf()
+            if rc:
+                cmd.extend(["--rclone-conf", str(rc)])
+        if args.get("auto_stop_vm") is False:
+            cmd.append("--no-stop-on-timeout")
+        if args.get("alarm_on_finish"):
+            cmd.append("--alarm-on-finish")
+        if args.get("alarm_on_error"):
+            cmd.append("--alarm-on-error")
+        try:
+            cmd.extend(["--colab-bin", _resolve_colab_bin()])
+        except FileNotFoundError:
+            pass
+
+        with open(log_file, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+
+        rec = {
+            "watch_id": wid,
+            "job_id": wid,
+            "pid": proc.pid,
+            "session": session or None,
+            "target_job_id": job_id or None,
+            "log_path": log_path or None,
+            "drive_watch_path": drive_watch_path or None,
+            "log_file": str(log_file),
+            "state": "running",
+            "started_at": time.time(),
+        }
+        watches[wid] = rec
+        _write_json(store_path, watches)
+        return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
+
+    raise ValueError(f"Unsupported colab_watch action: {action!r}")
+
+
+def tool_colab_shard_run(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args.get("action") or "start").strip().lower()
+    shard_job_id = str(args.get("shard_job_id") or "").strip()
+    store_path = data_dir / "shard_jobs.json"
+    shards = _read_json(store_path, {})
+    if not isinstance(shards, dict):
+        shards = {}
+
+    if action == "status":
+        if shard_job_id:
+            rec = shards.get(shard_job_id)
+            if not isinstance(rec, dict):
+                raise FileNotFoundError(f"Unknown shard_job_id: {shard_job_id}")
+            rec = dict(rec)
+            pid = rec.get("pid")
+            if isinstance(pid, int) and rec.get("state") == "running":
+                try:
+                    os.kill(pid, 0)
+                except OSError:
+                    rec["state"] = "finished"
+                    shards[shard_job_id] = rec
+                    _write_json(store_path, shards)
+            lp = Path(str(rec.get("log_file") or ""))
+            rec["tail_lines"] = lp.read_text(encoding="utf-8", errors="replace").splitlines()[-30:] if lp.is_file() else []
+            return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
+        out = {"action": "status", "count": len(shards), "shards": list(shards.values())}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "stop":
+        stopped: list[str] = []
+        targets = [shard_job_id] if shard_job_id else list(shards.keys())
+        for sid in targets:
+            rec = shards.get(sid)
+            if not isinstance(rec, dict):
+                continue
+            pid = rec.get("pid")
+            if isinstance(pid, int):
+                try:
+                    os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
+            rec["state"] = "stopped"
+            rec["stopped_at"] = time.time()
+            shards[sid] = rec
+            stopped.append(sid)
+        _write_json(store_path, shards)
+        out = {"action": "stop", "stopped": stopped}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "start":
+        runner_script = _plugin_root() / "scripts" / "colab_shard_runner.py"
+        if not runner_script.is_file():
+            raise FileNotFoundError(f"Missing shard runner script: {runner_script}")
+        script_path = str(args.get("script_path") or "").strip()
+        if not script_path:
+            raise ValueError("`script_path` is required for colab_shard_run(action='start')")
+        if not Path(script_path).expanduser().is_file():
+            raise FileNotFoundError(f"Shard script not found: {script_path}")
+
+        sid = shard_job_id or f"shard-{uuid.uuid4().hex[:8]}"
+        workers = int(args.get("workers", 5) or 5)
+        prefix = str(args.get("prefix") or "colab-shard").strip()
+        gpu = str(args.get("gpu") or "NONE").strip().upper()
+        out_dir = str(args.get("out_dir") or str(data_dir / "shards" / sid))
+        Path(out_dir).mkdir(parents=True, exist_ok=True)
+        log_file = Path(out_dir) / "shard_runner.log"
+
+        cmd = [
+            sys.executable,
+            "-B",
+            str(runner_script),
+            "--workers",
+            str(workers),
+            "--prefix",
+            prefix,
+            "--script",
+            str(Path(script_path).expanduser()),
+            "--gpu",
+            gpu,
+            "--out-dir",
+            out_dir,
+            "--timeout-sec",
+            str(int(args.get("timeout_sec", 3600) or 3600)),
+        ]
+        rc_arg = str(args.get("rclone_conf") or "").strip()
+        if rc_arg:
+            cmd.extend(["--rclone-conf", rc_arg])
+        for k, v in (args.get("env") or {}).items():
+            cmd.extend(["--env", f"{k}={v}"])
+        if args.get("remote_output"):
+            cmd.extend(["--remote-output", str(args["remote_output"])])
+        if args.get("merge_tar"):
+            cmd.extend(["--merge-tar", str(args["merge_tar"])])
+        if args.get("keep"):
+            cmd.append("--keep")
+        try:
+            cmd.extend(["--colab-bin", _resolve_colab_bin()])
+        except FileNotFoundError:
+            pass
+
+        with open(log_file, "a", encoding="utf-8") as lf:
+            proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=subprocess.STDOUT, start_new_session=True)
+
+        rec = {
+            "shard_job_id": sid,
+            "job_id": sid,
+            "pid": proc.pid,
+            "workers": workers,
+            "prefix": prefix,
+            "gpu": gpu,
+            "out_dir": out_dir,
+            "merge_tar": args.get("merge_tar") or None,
+            "log_file": str(log_file),
+            "state": "running",
+            "async": True,
+            "started_at": time.time(),
+            "poll_hint": f"Call colab_poll_job(job_id='{sid}') or colab_shard_run(action='status', shard_job_id='{sid}').",
+        }
+        shards[sid] = rec
+        _write_json(store_path, shards)
+        return {"content": [{"type": "text", "text": json.dumps(rec, indent=2)}], "structuredContent": rec}
+
+    raise ValueError(f"Unsupported colab_shard_run action: {action!r}")
+
+
+def tool_colab_session_control(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+    action = str(args["action"]).strip().lower()
+    session = str(args.get("session") or "").strip()
+    endpoint = str(args.get("endpoint") or "").strip()
+
+    if action == "restart_kernel":
+        if not session:
+            raise ValueError("`session` is required for action='restart_kernel'")
+        rest_res = None
+        try:
+            rest_res = _rest_restart_kernel(data_dir, session)
+        except Exception:
+            rest_res = None
+        if rest_res is not None:
+            _invalidate_status_cache()
+            out = {"action": "restart_kernel", "session": session, "transport": "rest", "ok": True, "detail": rest_res}
+            return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+        res = _run_colab(["restart-kernel", "-s", session], timeout=45)
+        if res.returncode != 0:
+            raise RuntimeError(f"restart-kernel failed: {(res.stderr or res.stdout).strip()[:240]}")
+        _invalidate_status_cache()
+        out = {"action": "restart_kernel", "session": session, "transport": "colab_cli", "ok": True, "output": res.stdout.strip()}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "get_web_url":
+        if not session and not endpoint:
+            raise ValueError("`session` or `endpoint` is required for action='get_web_url'")
+        if not endpoint and session:
+            local = _read_json(_sessions_file(), {})
+            if isinstance(local, dict) and isinstance(local.get(session), dict):
+                endpoint = str(local[session].get("endpoint") or "")
+            if not endpoint:
+                for srv in _fetch_sessions_safe():
+                    if srv.get("name") == session:
+                        endpoint = str(srv.get("endpoint") or "")
+                        break
+        web_url = _colab_web_url(endpoint) if endpoint else ""
+        if not web_url and session:
+            res = _run_colab(["url", "-s", session], timeout=20)
+            if res.returncode == 0 and res.stdout.strip():
+                web_url = res.stdout.strip().splitlines()[-1].strip()
+        if not web_url:
+            raise FileNotFoundError(f"Could not resolve Colab web URL for session={session!r} endpoint={endpoint!r}")
+        out = {"action": "get_web_url", "session": session or None, "endpoint": endpoint or None, "web_url": web_url}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "adopt_orphan":
+        if not session or not endpoint:
+            raise ValueError("`session` and `endpoint` are required for action='adopt_orphan'")
+        adopted = _adopt_endpoint_into_sessions(
+            data_dir,
+            session,
+            endpoint,
+            accelerator=str(args.get("accelerator") or "NONE"),
+            machine_shape=str(args.get("machine_shape") or "STANDARD"),
+        )
+        out = {"action": "adopt_orphan", "ok": True, "session": session, "endpoint": endpoint, "record": adopted}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    if action == "refresh_tokens":
+        tokens = _fetch_proxy_tokens_fallback(data_dir, force_refresh=True)
+        _invalidate_status_cache()
+        out = {"action": "refresh_tokens", "ok": True, "refreshed_endpoints": len(tokens)}
+        return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
+
+    raise ValueError(f"Unsupported colab_session_control action: {action!r}")
+
+
 # ---------------------------------------------------------------------------
 # Tool & Resource Registry
 # ---------------------------------------------------------------------------
@@ -2653,9 +4667,10 @@ def tool_colab_wakeup_alarm(_data_dir: Path, args: dict[str, Any]) -> dict[str, 
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "colab_dashboard",
-        "description": "Open the interactive Colab Pilot dashboard showing live Compute Unit balance, burn rate, 1/5th monthly Ultra budget guardrail, active sessions, detached jobs, and alarm controls.",
+        "description": "Open the interactive Colab Pilot dashboard showing live Compute Unit balance, burn rate, one-fifth monthly Ultra budget guardrail, active sessions, detached jobs, and alarm controls.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "ultra_monthly_cu": {"type": "number", "default": 25000},
                 "budget_fraction": {"type": "number", "default": 0.20},
@@ -2673,10 +4688,27 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "colab_allocate_cascade",
-        "description": "Try GPU tiers in priority order (e.g. A100-highmem -> A100 -> G4 -> L4, or prefer_gpus + high_mem) within a hard <=145s wall-clock budget, skip unsupported accelerators immediately, verify BF16 support, probe VRAM/RAM/NVENC, and return safe DataLoader/crop sizing.",
+        "name": "colab_status",
+        "description": "Return lightweight text-only Compute Unit balance, active sessions, orphans, detached jobs, transfers, leases, and optional telemetry without opening the dashboard UI.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "include_telemetry": {"type": "boolean", "default": False},
+                "reconcile_orphans": {"type": "boolean", "default": False},
+                "unassign_orphans": {"type": "boolean", "default": False},
+                "adopt_orphan_as": {"type": "string"},
+                "refresh_tokens": {"type": "boolean", "default": False},
+                "force_refresh": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "colab_allocate_cascade",
+        "description": "Try GPU or TPU tiers in priority order (A100-highmem -> A100 -> G4 -> L4, V5E1, V6E1, or prefer_gpus + high_mem) with orphan cleanup, BF16 verification, and up to 240s budget via automatic 150s async handoff.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "tiers": {"type": "array", "items": {"type": "string"}, "default": ["A100-highmem", "A100", "G4", "L4"]},
@@ -2686,18 +4718,20 @@ TOOLS: list[dict[str, Any]] = [
                 "require_bf16": {"type": "boolean", "default": True},
                 "keep_warm_minutes": {"type": "number", "default": 0},
                 "max_wall_seconds": {"type": "number", "default": 140},
+                "async_allocate": {"type": "boolean", "default": False},
             },
             "required": ["session"],
         },
     },
     {
         "name": "colab_mount_rclone",
-        "description": "Headlessly configure rclone and mount Google Drive on a Colab VM (zero interactive OAuth) with workload-tuned VFS flags (random_seek vs streaming) and optional .env secret forwarding (e.g. HF_TOKEN).",
+        "description": "Headlessly configure rclone on a Colab VM (default config_only for direct rclone copy; optional random_seek/streaming FUSE mount with fusermount3 support) and forward .env secrets.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
-                "mode": {"type": "string", "enum": ["random_seek", "streaming", "config_only"], "default": "random_seek"},
+                "mode": {"type": "string", "enum": ["config_only", "random_seek", "streaming"], "default": "config_only"},
                 "remote_name": {"type": "string"},
                 "mount_point": {"type": "string", "default": "/content/drive"},
                 "rclone_conf": {"type": "string"},
@@ -2708,18 +4742,23 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_smart_transfer",
-        "description": "Transfer single or batch files safely between workstation, Google Drive, and Colab VMs: auto-mkdir before direct upload (<=24 MiB), Drive staging (>24 MiB, async for >100 MiB), batch files sync, remote_glob downloads, and headless drive_to_vm / drive_pull with archive extraction.",
+        "description": "Complete 3-way transfer hub between workstation, Google Drive, and Colab VMs: upload, download, drive_to_vm, vm_to_drive, drive_to_local, drive_ls, batch files, remote_glob, and multi-VM code_bundle.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
-                "direction": {"type": "string", "enum": ["upload", "download", "drive_to_vm"]},
+                "sessions": {"type": "array", "items": {"type": "string"}},
+                "direction": {"type": "string", "enum": ["upload", "download", "drive_to_vm", "vm_to_drive", "drive_to_local", "drive_ls"]},
                 "local_path": {"type": "string"},
                 "remote_path": {"type": "string"},
+                "paths": {"type": "array", "items": {"type": "string"}},
+                "py_compile": {"type": "boolean", "default": True},
                 "files": {
                     "type": "array",
                     "items": {
                         "type": "object",
+                        "additionalProperties": False,
                         "properties": {
                             "local_path": {"type": "string"},
                             "remote_path": {"type": "string"},
@@ -2728,9 +4767,13 @@ TOOLS: list[dict[str, Any]] = [
                     },
                 },
                 "remote_glob": {"type": "string"},
-                "mode": {"type": "string", "enum": ["auto", "drive_stage", "drive_pull", "chunked", "direct"], "default": "auto"},
+                "mode": {"type": "string", "enum": ["auto", "drive_stage", "drive_pull", "chunked", "direct", "code_bundle"], "default": "auto"},
                 "drive_cache_path": {"type": "string", "default": "gdrive_root:Colab Notebooks/colab_pilot_cache"},
                 "drive_source": {"type": "string"},
+                "drive_dest": {"type": "string"},
+                "include": {"type": "array", "items": {"type": "string"}},
+                "exclude": {"type": "array", "items": {"type": "string"}},
+                "max_depth": {"type": "integer", "default": 1},
                 "extract_archives": {"type": "boolean", "default": False},
                 "extract_dir": {"type": "string"},
                 "async_transfer": {"type": "boolean", "default": False},
@@ -2740,14 +4783,72 @@ TOOLS: list[dict[str, Any]] = [
         },
     },
     {
-        "name": "colab_launch_detached",
-        "description": "Launch a local or already-staged remote Python script detached via nohup on a Colab VM with cwd, custom log_path mirroring, optional warm-chain kill_existing_pattern/clean_globs, 10s GPU heartbeat JSON, incremental Drive checkpoint mirroring, and local runtime keepalive.",
+        "name": "colab_fs",
+        "description": "Fast pure-HTTP REST filesystem operations on a Colab VM (ls, stat, read_text, read_tail, read_json, mkdir, rm, glob) with zero WebSockets.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "session": {"type": "string"},
+                "action": {"type": "string", "enum": ["ls", "stat", "read_text", "read_tail", "read_json", "mkdir", "rm", "glob"]},
+                "path": {"type": "string", "default": "/content"},
+                "pattern": {"type": "string"},
+                "tail_lines": {"type": "integer", "default": 100},
+                "max_bytes": {"type": "integer", "default": 65536},
+                "recursive": {"type": "boolean", "default": False},
+            },
+            "required": ["session", "action"],
+        },
+    },
+    {
+        "name": "colab_bootstrap",
+        "description": "Declarative, idempotent Colab VM provisioner for apt/pip packages, rclone config injection, .env secret forwarding, Drive archive pulls, post commands, and binary verification (detached by default).",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "session": {"type": "string"},
+                "apt_packages": {"type": "array", "items": {"type": "string"}},
+                "pip_packages": {"type": "array", "items": {"type": "string"}},
+                "rclone_config": {"type": "boolean", "default": True},
+                "rclone_conf": {"type": "string"},
+                "forward_env_keys": {"type": "array", "items": {"type": "string"}},
+                "drive_pulls": {
+                    "type": "array",
+                    "items": {
+                        "type": "object",
+                        "additionalProperties": False,
+                        "properties": {
+                            "source": {"type": "string"},
+                            "dest": {"type": "string"},
+                            "extract": {"type": "boolean", "default": False},
+                            "extract_dir": {"type": "string"},
+                            "exclude": {"type": "array", "items": {"type": "string"}},
+                        },
+                        "required": ["source", "dest"],
+                    },
+                },
+                "post_commands": {"type": "array", "items": {"type": "string"}},
+                "verify_bins": {"type": "array", "items": {"type": "string"}},
+                "detached": {"type": "boolean", "default": True},
+                "job_id": {"type": "string"},
+            },
+            "required": ["session"],
+        },
+    },
+    {
+        "name": "colab_launch_detached",
+        "description": "Launch a local, remote, or inline Python/Bash script (or producer-consumer watch_drive daemon) detached via nohup with setup_commands, rolling tail.txt, Drive checkpoint mirroring, and keepalive.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "script_path": {"type": "string"},
                 "remote_script_path": {"type": "string"},
+                "inline_script": {"type": "string"},
+                "script_type": {"type": "string", "enum": ["python", "bash"], "default": "python"},
+                "setup_commands": {"type": "array", "items": {"type": "string"}},
                 "cwd": {"type": "string"},
                 "log_path": {"type": "string"},
                 "args": {"type": "array", "items": {"type": "string"}},
@@ -2760,15 +4861,31 @@ TOOLS: list[dict[str, Any]] = [
                 "sync_dir": {"type": "string"},
                 "drive_sync_dest": {"type": "string"},
                 "sync_include": {"type": "array", "items": {"type": "string"}},
+                "sync_interval_sec": {"type": "number", "default": 30},
+                "watch_drive": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "properties": {
+                        "watch_drive_dir": {"type": "string"},
+                        "match_glob": {"type": "string", "default": "*"},
+                        "on_file_command": {"type": "string"},
+                        "result_dir": {"type": "string"},
+                        "result_drive_dest": {"type": "string"},
+                        "poll_interval_sec": {"type": "number", "default": 20},
+                        "idle_exit_minutes": {"type": "number", "default": 15},
+                    },
+                    "required": ["watch_drive_dir", "on_file_command"],
+                },
             },
-            "required": ["session", "script_path"],
+            "required": ["session"],
         },
     },
     {
         "name": "colab_poll_job",
-        "description": "Poll a detached Colab job (status.json + job.log), a background drive_stage/drive_pull transfer, or any ad-hoc process/log_path/artifacts_dir on a Colab VM with live GPU/VRAM/RAM/Disk telemetry.",
+        "description": "Poll a detached job (REST status.json + rolling tail.txt + post-teardown Drive fallback), transfer, allocation, shard run, watchdog, or ad-hoc log/PID/artifacts_dir.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "job_id": {"type": "string"},
@@ -2783,9 +4900,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_exec",
-        "description": "Execute a bounded (<=120s), non-TTY one-shot shell command or Python snippet on a Colab VM (auto-routing over colab ssh if the Jupyter kernel is busy) with optional safe PID/pattern kill and file glob cleanup.",
+        "description": "Execute a bounded (<=120s), non-TTY shell command or Python snippet on a Colab VM with smart SSH routing and automatic WebSocket-drop failover, plus safe PID/glob cleanup.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "command": {"type": "string"},
@@ -2803,10 +4921,75 @@ TOOLS: list[dict[str, Any]] = [
         "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
     {
-        "name": "colab_reset_vram",
-        "description": "Clear sys.last_traceback, IPython Out caches, optional globals, and torch.cuda.empty_cache() to free zombie VRAM after a crashed cell.",
+        "name": "colab_watch",
+        "description": "Start, check status of, or stop an active background stall/error/VM-reachability/Drive-artifact watchdog with optional wakeup alarm and auto-stop.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "status", "stop"]},
+                "watch_id": {"type": "string"},
+                "session": {"type": "string"},
+                "job_id": {"type": "string"},
+                "log_path": {"type": "string"},
+                "drive_watch_path": {"type": "string"},
+                "drive_expected_glob": {"type": "string", "default": "*"},
+                "done_marker": {"type": "string", "default": "DONE:"},
+                "poll_sec": {"type": "number", "default": 20},
+                "max_stall_sec": {"type": "number", "default": 900},
+                "max_runtime_sec": {"type": "number", "default": 3300},
+                "auto_stop_vm": {"type": "boolean", "default": True},
+                "alarm_on_finish": {"type": "boolean", "default": False},
+                "alarm_on_error": {"type": "boolean", "default": False},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "colab_shard_run",
+        "description": "Launch, inspect, or stop parallel isolated-config CPU or GPU Colab shard workers with automatic output download, tar/manifest merge, and guaranteed VM teardown.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["start", "status", "stop"], "default": "start"},
+                "shard_job_id": {"type": "string"},
+                "script_path": {"type": "string"},
+                "workers": {"type": "integer", "default": 5},
+                "prefix": {"type": "string", "default": "colab-shard"},
+                "gpu": {"type": "string", "default": "NONE"},
+                "rclone_conf": {"type": "string"},
+                "env": {"type": "object"},
+                "remote_output": {"type": "string"},
+                "out_dir": {"type": "string"},
+                "merge_tar": {"type": "string"},
+                "timeout_sec": {"type": "integer", "default": 3600},
+                "keep": {"type": "boolean", "default": False},
+            },
+        },
+    },
+    {
+        "name": "colab_session_control",
+        "description": "Manage Colab session lifecycle controls: restart_kernel (HTTP REST fast-path), get_web_url, adopt_orphan, and refresh_tokens.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "action": {"type": "string", "enum": ["restart_kernel", "get_web_url", "adopt_orphan", "refresh_tokens"]},
+                "session": {"type": "string"},
+                "endpoint": {"type": "string"},
+                "accelerator": {"type": "string"},
+                "machine_shape": {"type": "string"},
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "colab_reset_vram",
+        "description": "Clear sys.last_traceback, IPython Out caches, optional globals, and torch.cuda.empty_cache() inside the Jupyter kernel to free zombie VRAM after a crashed cell.",
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "drop_globals": {"type": "array", "items": {"type": "string"}},
@@ -2820,6 +5003,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Register or clear a timed keep-warm lease for a Colab session so the Stop CU-leak guardrail allows the turn to end intentionally.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
                 "minutes": {"type": "number", "default": 30},
@@ -2835,6 +5019,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Stop one named Colab session or all active Colab sessions, clear leases, and return verified 0.00/hr Compute Unit usage.",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "session": {"type": "string"},
             },
@@ -2846,6 +5031,7 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Control the escalating multi-voice macOS TTS + chirp wakeup alarm (start, stop, status, test_chirp, self_test).",
         "inputSchema": {
             "type": "object",
+            "additionalProperties": False,
             "properties": {
                 "action": {"type": "string", "enum": ["start", "stop", "status", "test_chirp", "self_test"], "default": "status"},
                 "phrase": {"type": "string", "default": "0 0 0 0 0 Colab job complete"},
@@ -2857,19 +5043,49 @@ TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+TOOL_SCHEMAS: dict[str, dict[str, Any]] = {t["name"]: t["inputSchema"] for t in TOOLS}
+
 TOOL_DISPATCH = {
     "colab_dashboard": tool_colab_dashboard,
+    "colab_status": tool_colab_status,
     "colab_allocate_cascade": tool_colab_allocate_cascade,
     "colab_mount_rclone": tool_colab_mount_rclone,
     "colab_smart_transfer": tool_colab_smart_transfer,
+    "colab_fs": tool_colab_fs,
+    "colab_bootstrap": tool_colab_bootstrap,
     "colab_launch_detached": tool_colab_launch_detached,
     "colab_poll_job": tool_colab_poll_job,
     "colab_exec": tool_colab_exec,
+    "colab_watch": tool_colab_watch,
+    "colab_shard_run": tool_colab_shard_run,
+    "colab_session_control": tool_colab_session_control,
     "colab_reset_vram": tool_colab_reset_vram,
     "colab_keep_warm": tool_colab_keep_warm,
     "colab_stop_all": tool_colab_stop_all,
     "colab_wakeup_alarm": tool_colab_wakeup_alarm,
 }
+
+
+def _validate_tool_args(name: str, arguments: Any) -> dict[str, Any]:
+    if not isinstance(arguments, dict):
+        raise ValueError(f"Arguments for {name} must be a JSON object")
+    schema = TOOL_SCHEMAS.get(name) or {}
+    props = schema.get("properties") or {}
+    unknown = [k for k in arguments.keys() if k not in props]
+    if unknown:
+        valid_list = ", ".join(props.keys())
+        raise ValueError(f"Unknown argument(s) {unknown} for {name}; valid parameters: {valid_list}")
+    for req_k in schema.get("required") or []:
+        if req_k not in arguments or arguments[req_k] is None:
+            raise ValueError(f"Missing required argument '{req_k}' for {name}")
+    for k, val in arguments.items():
+        if val is None:
+            continue
+        p_schema = props.get(k) or {}
+        enum_vals = p_schema.get("enum")
+        if enum_vals is not None and val not in enum_vals:
+            raise ValueError(f"Invalid value {val!r} for '{k}' in {name}; allowed: {enum_vals}")
+    return arguments
 
 
 def _send(obj: dict[str, Any]) -> None:
@@ -2900,7 +5116,7 @@ def _handle_request(req: dict[str, Any], data_dir: Path) -> None:
                             "tools": {"listChanged": False},
                             "resources": {"subscribe": False, "listChanged": False},
                         },
-                        "serverInfo": {"name": "colab-pilot", "version": "1.4.0"},
+                        "serverInfo": {"name": "colab-pilot", "version": SERVER_VERSION},
                     },
                 }
             )
@@ -2976,7 +5192,8 @@ def _handle_request(req: dict[str, Any], data_dir: Path) -> None:
                         "started_at": time.time(),
                     }
             try:
-                res = fn(data_dir, arguments)
+                validated_args = _validate_tool_args(name, arguments)
+                res = fn(data_dir, validated_args)
                 _send({"jsonrpc": "2.0", "id": req_id, "result": res})
             except Exception as exc:
                 _send(

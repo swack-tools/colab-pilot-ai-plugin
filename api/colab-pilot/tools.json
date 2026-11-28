@@ -4,42 +4,72 @@
     {
       "name": "colab_dashboard",
       "title": "Open Colab Pilot dashboard",
-      "description": "Open the interactive Colab Pilot dashboard showing Compute Unit balance, burn rate, monthly budget guardrail, active sessions with live GPU, VRAM, system RAM, disk, and CPU telemetry, detached jobs, and alarm controls."
+      "description": "Open the interactive Colab Pilot dashboard showing Compute Unit balance, burn rate, one-fifth monthly budget guardrail, active sessions with live GPU, VRAM, system RAM, disk, and CPU telemetry, detached jobs, and alarm controls."
+    },
+    {
+      "name": "colab_status",
+      "title": "Check lightweight Colab status",
+      "description": "Return text-only Compute Unit balance, active sessions, orphan assignments, detached jobs, transfers, leases, and optional telemetry without opening the dashboard UI."
     },
     {
       "name": "colab_allocate_cascade",
-      "title": "Allocate GPU cascade",
-      "description": "Try GPU tiers in priority order (supporting prefer_gpus, high_mem, and configurable per-tier timeouts), verify BF16 support, probe VRAM, system RAM, and NVENC availability, and return safe DataLoader and crop sizing."
+      "title": "Allocate GPU or TPU cascade",
+      "description": "Try GPU or TPU tiers in priority order with orphan cleanup, BF16 verification, hardware probing, and up to a 240-second budget through automatic 150-second asynchronous handoff."
     },
     {
       "name": "colab_mount_rclone",
-      "title": "Mount Google Drive with rclone",
-      "description": "Configure rclone and mount Google Drive headlessly on a Colab VM with workload-tuned VFS flags and optional secret forwarding."
+      "title": "Configure or mount rclone Drive",
+      "description": "Configure rclone headlessly on a Colab VM (defaulting to config_only for direct copies, or optional random_seek and streaming mounts with fusermount3 support) and forward environment secrets."
     },
     {
       "name": "colab_smart_transfer",
-      "title": "Transfer files safely",
-      "description": "Transfer single or batch files between workstation, Google Drive, and Colab VMs with auto-mkdir direct upload, async Drive staging, remote_glob downloads, and headless drive_pull archive extraction."
+      "title": "Transfer files across workstation, Drive, and VMs",
+      "description": "Move single or batch files across workstation, Google Drive, and Colab VMs using upload, download, drive_to_vm, vm_to_drive, drive_to_local, drive_ls, remote_glob, and multi-VM code_bundle."
+    },
+    {
+      "name": "colab_fs",
+      "title": "Run REST filesystem operations",
+      "description": "Perform fast HTTP REST filesystem actions (ls, stat, read_text, read_tail, read_json, mkdir, rm, and glob) on a Colab VM without WebSockets."
+    },
+    {
+      "name": "colab_bootstrap",
+      "title": "Bootstrap Colab VM environment",
+      "description": "Provision a Colab VM declaratively with apt and pip packages, rclone configuration, forwarded secrets, Drive archive pulls, post commands, and binary verification."
     },
     {
       "name": "colab_launch_detached",
-      "title": "Launch detached job",
-      "description": "Launch a local or already-staged remote Python script detached with nohup, cwd and custom log mirroring, warm-chain process cleanup, carriage-return log normalization, and 10-second GPU heartbeat status."
+      "title": "Launch detached job or Drive watcher",
+      "description": "Launch a local, remote, or inline Python or Bash script (or a Drive-watching consumer daemon) detached with nohup, setup commands, rolling tail logs, Drive checkpoint mirroring, and keepalive."
     },
     {
       "name": "colab_poll_job",
-      "title": "Poll detached job",
-      "description": "Poll a detached Colab job, background Drive transfer, or ad-hoc process, log path, and artifacts directory with live GPU, VRAM, RAM, and disk telemetry."
+      "title": "Poll detached job or background task",
+      "description": "Poll a detached Colab job (using REST status JSON, rolling tail logs, and post-teardown Drive fallback), transfer, allocation, shard run, watchdog, or ad-hoc process and log path."
     },
     {
       "name": "colab_exec",
       "title": "Run bounded remote command",
-      "description": "Run a bounded one-shot shell command or Python snippet on a Colab VM (auto-routing over SSH when the kernel is busy) with optional safe PID cleanup and file glob removal."
+      "description": "Run a bounded one-shot shell command or Python snippet on a Colab VM with smart SSH routing, automatic WebSocket-drop failover, and safe process or glob cleanup."
+    },
+    {
+      "name": "colab_watch",
+      "title": "Control background job watchdog",
+      "description": "Start, inspect, or stop an active stall, error, VM-reachability, or Drive-artifact watchdog with optional wakeup alarm and automatic session stop."
+    },
+    {
+      "name": "colab_shard_run",
+      "title": "Run parallel Colab shards",
+      "description": "Launch, inspect, or stop isolated parallel CPU or GPU Colab shard workers with automatic output download, tar and manifest merge, and guaranteed VM teardown."
+    },
+    {
+      "name": "colab_session_control",
+      "title": "Control Colab session lifecycle",
+      "description": "Restart a Jupyter kernel over REST, resolve a session web URL, adopt an untracked server orphan, or refresh runtime proxy tokens."
     },
     {
       "name": "colab_reset_vram",
       "title": "Reset zombie VRAM",
-      "description": "Clear sys.last_traceback, IPython Out caches, optional globals, and torch.cuda.empty_cache to reclaim VRAM after a failed cell."
+      "description": "Clear sys.last_traceback, IPython Out caches, optional globals, and torch.cuda.empty_cache inside the Jupyter kernel to reclaim VRAM after a failed cell."
     },
     {
       "name": "colab_keep_warm",

@@ -14,6 +14,8 @@ Optionally triggers colab_wakeup_alarm.py (--alarm-on-finish / --alarm-on-error)
 from __future__ import annotations
 
 import argparse
+import base64
+import fnmatch
 import json
 import os
 import shutil
@@ -21,6 +23,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 from pathlib import Path
 from typing import Sequence
 
@@ -93,7 +97,48 @@ def _probe_session(colab_bin: str, session: str) -> bool:
         return False
 
 
+def _download_remote_text_rest(session: str, remote_path: str) -> str | None:
+    """Fast pure-HTTP REST /api/contents read (zero WebSocket, zero CLI subprocess)."""
+    if not remote_path.startswith("/content/"):
+        return None
+    sess_file = Path.home() / ".config" / "colab-cli" / "sessions.json"
+    if not sess_file.is_file():
+        return None
+    try:
+        meta = json.loads(sess_file.read_text(encoding="utf-8")).get(session)
+        if not isinstance(meta, dict):
+            return None
+        url = str(meta.get("url") or "").rstrip("/")
+        tok = str(meta.get("token") or "")
+        if not url or not tok:
+            return None
+        rel = remote_path[len("/content/"):].strip("/")
+        req = urllib.request.Request(
+            f"{url}/api/contents/{urllib.parse.quote(rel, safe='/')}?content=1&authuser=0",
+            headers={
+                "X-Colab-Runtime-Proxy-Token": tok,
+                "X-Colab-Client-Agent": "colab-cli",
+                "Accept": "application/json",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10.0) as resp:
+            obj = json.loads(resp.read().decode("utf-8", errors="replace"))
+        val = obj.get("content")
+        if val is None:
+            return None
+        if obj.get("format") == "base64":
+            return base64.b64decode(str(val)).decode("utf-8", errors="replace")
+        if obj.get("format") == "json":
+            return json.dumps(val)
+        return str(val)
+    except Exception:
+        return None
+
+
 def _download_remote_text(colab_bin: str, session: str, remote_path: str) -> str | None:
+    rest_txt = _download_remote_text_rest(session, remote_path)
+    if rest_txt is not None:
+        return rest_txt
     tmp_dir = tempfile.mkdtemp(prefix="colab_wd_")
     local_p = os.path.join(tmp_dir, "out.txt")
     try:
@@ -141,6 +186,9 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     p.add_argument("--log-file", default="", help="Path to local runner or task log file")
     p.add_argument("--session", default="", help="Colab session name (empty string disables remote probe)")
     p.add_argument("--job-id", default="", help="Detached remote job ID under /content/.colab_jobs/<job_id>/")
+    p.add_argument("--drive-watch-path", default="", help="Optional Google Drive rclone path to watch for matching artifacts")
+    p.add_argument("--drive-expected-glob", default="*", help="Glob pattern for --drive-watch-path artifacts")
+    p.add_argument("--rclone-conf", default="", help="Optional rclone.conf path for --drive-watch-path")
     p.add_argument("--colab-bin", default="/Users/allen/.local/bin/colab", help="Path to colab CLI binary")
     p.add_argument("--done-marker", default="DONE:", help="Completion substring in log")
     p.add_argument("--poll-sec", type=float, default=20.0)
@@ -155,8 +203,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
-    if not args.log_file and not (args.session and args.job_id):
-        print("ERROR: Provide --log-file or both --session and --job-id", file=sys.stderr)
+    if not args.log_file and not (args.session and args.job_id) and not args.drive_watch_path:
+        print("ERROR: Provide --log-file, --session + --job-id, or --drive-watch-path", file=sys.stderr)
         return 2
 
     colab_bin = _resolve_colab_bin(args.colab_bin)
@@ -209,10 +257,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                     _trigger_alarm("0 0 0 0 0 Colab job hit an error")
                 return 1
 
-        # 2. Remote detached job mode
+        # 2. Remote detached job mode (prefers O(1) tail.txt over full job.log)
         if args.session and args.job_id:
             status_raw = _download_remote_text(colab_bin, args.session, f"/content/.colab_jobs/{args.job_id}/status.json")
-            log_raw = _download_remote_text(colab_bin, args.session, f"/content/.colab_jobs/{args.job_id}/job.log")
+            log_raw = _download_remote_text(colab_bin, args.session, f"/content/.colab_jobs/{args.job_id}/tail.txt")
+            if log_raw is None:
+                log_raw = _download_remote_text(colab_bin, args.session, f"/content/.colab_jobs/{args.job_id}/job.log")
+
+        # 2b. Google Drive artifact watch mode
+        if args.drive_watch_path:
+            cmd = ["rclone", "lsf", args.drive_watch_path, "--files-only"]
+            if args.rclone_conf:
+                cmd.extend(["--config", args.rclone_conf])
+            try:
+                dr = subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+                if dr.returncode == 0:
+                    hits = [
+                        ln.strip()
+                        for ln in (dr.stdout or "").splitlines()
+                        if ln.strip() and fnmatch.fnmatch(ln.strip(), args.drive_expected_glob)
+                    ]
+                    if hits:
+                        print(f"[WATCHDOG:DONE] Drive artifacts detected: {hits}", flush=True)
+                        if args.alarm_on_finish:
+                            _trigger_alarm("0 0 0 0 0 Colab Drive artifacts ready")
+                        return 0
+            except Exception as exc:
+                print(f"[watchdog] drive watch note: {exc}", flush=True)
+
+        if args.session and args.job_id:
 
             if status_raw is not None:
                 consec_probe_fails = 0

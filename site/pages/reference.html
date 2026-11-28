@@ -1,6 +1,6 @@
 <p class="eyebrow">API, hooks, and packaging</p>
 <h1>Technical<span> reference</span></h1>
-<p class="lead">Complete specification of the 11 <code>pilot</code> MCP tools, lifecycle hooks, interactive MCP App UI, state files, and deterministic release packaging.</p>
+<p class="lead">Complete specification of the 17 <code>pilot</code> MCP tools, lifecycle hooks, interactive MCP App UI, state files, and deterministic release packaging.</p>
 
 <nav class="toc" aria-label="On this page">
 <a href="#mcp-tools">MCP tools</a>
@@ -12,19 +12,25 @@
 
 <section id="mcp-tools">
 <h2><code>pilot</code> MCP server tools</h2>
-<p>The bundled local stdio server (<code>scripts/colab_mcp_server.py</code>) exposes 11 tools and the interactive dashboard resource:</p>
+<p>The bundled local stdio server (<code>scripts/colab_mcp_server.py</code>) exposes 17 tools with strict schema validation and the interactive dashboard resource:</p>
 <div class="table-scroll">
 <table>
 <thead><tr><th>Tool</th><th>Purpose</th><th>Key behavior</th></tr></thead>
 <tbody>
-<tr><td><code>colab_dashboard</code></td><td>Live CU &amp; session telemetry</td><td>Reads <code>colab usage</code>, active sessions, detached jobs, keep-warm leases, and alarm state.</td></tr>
-<tr><td><code>colab_allocate_cascade</code></td><td>BF16 GPU cascade allocation</td><td>Tries tiers in priority order (supporting <code>prefer_gpus</code> and <code>high_mem</code>), probes GPU/VRAM/RAM/BF16, and recommends safe worker counts.</td></tr>
-<tr><td><code>colab_mount_rclone</code></td><td>Headless Google Drive mount</td><td>Copies local <code>rclone.conf</code> and mounts Drive read-only with streaming or random-seek tuning.</td></tr>
-<tr><td><code>colab_smart_transfer</code></td><td>Zero-waste archive transfer</td><td>Auto-mkdir direct upload ≤24 MiB, Drive staging, batch <code>files</code>, <code>remote_glob</code> downloads, and headless <code>drive_pull</code> extraction.</td></tr>
-<tr><td><code>colab_launch_detached</code></td><td>WebSocket-proof job launcher</td><td>Runs local or remote Python scripts under <code>nohup</code> with <code>cwd</code>, custom log mirroring, warm-chain cleanup, and 10-second GPU heartbeats.</td></tr>
-<tr><td><code>colab_poll_job</code></td><td>REST job &amp; log poller</td><td>Fetches job status JSON, background transfers, or ad-hoc logs, processes, and output directories without holding a WebSocket open.</td></tr>
-<tr><td><code>colab_exec</code></td><td>Bounded remote command</td><td>Executes bounded one-shot shell or Python commands (routing over SSH if kernel is busy) with optional safe PID/glob cleanup.</td></tr>
-<tr><td><code>colab_reset_vram</code></td><td>Zombie CUDA memory flush</td><td>Clears tracebacks, IPython <code>Out</code> caches, and PyTorch CUDA cache, reporting before/after VRAM.</td></tr>
+<tr><td><code>colab_dashboard</code></td><td>Live CU &amp; session telemetry UI</td><td>Reads <code>colab usage</code>, active sessions, detached jobs, keep-warm leases, and alarm state with an 8-second shared cache.</td></tr>
+<tr><td><code>colab_status</code></td><td>Lightweight text-only status</td><td>Returns Compute Unit balance, sessions, orphan reconciliation, and background jobs without opening the dashboard UI.</td></tr>
+<tr><td><code>colab_allocate_cascade</code></td><td>BF16 GPU &amp; TPU cascade</td><td>Tries tiers in priority order with orphan cleanup, probes GPU/VRAM/RAM/BF16, and auto-hands off past 150s up to 240s.</td></tr>
+<tr><td><code>colab_mount_rclone</code></td><td>Headless rclone config &amp; mount</td><td>Configures <code>rclone.conf</code> (<code>config_only</code> default) or mounts Drive with <code>fusermount3</code> and VFS tuning.</td></tr>
+<tr><td><code>colab_smart_transfer</code></td><td>3-way Workstation/Drive/VM hub</td><td>Handles <code>upload</code>, <code>download</code>, <code>drive_to_vm</code>, <code>vm_to_drive</code>, <code>drive_to_local</code>, <code>drive_ls</code>, <code>remote_glob</code>, and multi-VM <code>code_bundle</code>.</td></tr>
+<tr><td><code>colab_fs</code></td><td>Pure HTTP REST filesystem</td><td>Runs <code>ls</code>, <code>stat</code>, <code>read_text</code>, <code>read_tail</code>, <code>read_json</code>, <code>mkdir</code>, <code>rm</code>, and <code>glob</code> via Jupyter <code>/api/contents</code> with zero WebSockets.</td></tr>
+<tr><td><code>colab_bootstrap</code></td><td>Declarative VM provisioner</td><td>Installs <code>apt</code>/<code>pip</code> packages, injects <code>rclone.conf</code>, pulls Drive archives, runs post commands, and verifies binaries (detached by default).</td></tr>
+<tr><td><code>colab_launch_detached</code></td><td>WebSocket-proof job launcher</td><td>Runs local, remote, or inline Python/Bash scripts (or <code>watch_drive</code> consumer daemons) with <code>setup_commands</code>, rolling <code>tail.txt</code>, and Drive sync.</td></tr>
+<tr><td><code>colab_poll_job</code></td><td>REST job &amp; log poller</td><td>Reads REST <code>status.json</code> + rolling <code>tail.txt</code> (with post-teardown Drive fallback), transfers, allocations, shards, watchdogs, or ad-hoc logs.</td></tr>
+<tr><td><code>colab_exec</code></td><td>Bounded remote command</td><td>Executes bounded one-shot shell or Python commands with smart SSH routing, automatic WebSocket-drop failover, and safe PID/glob cleanup.</td></tr>
+<tr><td><code>colab_watch</code></td><td>Background job watchdog</td><td>Starts, inspects, or stops stall/error/VM-reachability/Drive-artifact watchdogs with optional wakeup alarm.</td></tr>
+<tr><td><code>colab_shard_run</code></td><td>Parallel Colab shard runner</td><td>Launches isolated CPU/GPU shard workers asynchronously with tar/manifest merge and guaranteed teardown.</td></tr>
+<tr><td><code>colab_session_control</code></td><td>Session lifecycle controls</td><td>Restarts Jupyter kernels over REST, resolves web URLs, adopts orphan endpoints, and refreshes proxy tokens.</td></tr>
+<tr><td><code>colab_reset_vram</code></td><td>Zombie CUDA memory flush</td><td>Clears tracebacks, IPython <code>Out</code> caches, and PyTorch CUDA cache inside the kernel, reporting before/after VRAM.</td></tr>
 <tr><td><code>colab_keep_warm</code></td><td>Timed keep-warm lease</td><td>Registers or clears a timed lease so the <code>Stop</code> hook permits ending the turn intentionally.</td></tr>
 <tr><td><code>colab_stop_all</code></td><td>Verified VM teardown</td><td>Stops one named session or every active session, clears leases, and verifies <code>0.00/hr</code> burn.</td></tr>
 <tr><td><code>colab_wakeup_alarm</code></td><td>Escalating completion alarm</td><td>Starts, stops, inspects, or self-tests multi-voice macOS TTS + chirp synthesis.</td></tr>
@@ -40,7 +46,7 @@
 <thead><tr><th>Event</th><th>Trigger</th><th>Enforcement</th></tr></thead>
 <tbody>
 <tr><td><code>SessionStart</code></td><td>New session startup</td><td>Injects a concise summary of active Colab VMs and current Compute Unit burn rate.</td></tr>
-<tr><td><code>PreToolUse</code></td><td>Shell tool invocation</td><td>Blocks TTY-hanging <code>colab drivemount</code>/<code>auth</code>/<code>pay</code>/<code>repl</code>, invalid <code>--gpu</code> tiers, and <code>&gt;30 MiB</code> direct <code>colab upload</code>.</td></tr>
+<tr><td><code>PreToolUse</code></td><td>Shell tool invocation</td><td>Blocks TTY-hanging <code>colab</code> commands, raw <code>colab</code> CLI subcommands, and Colab-scoped <code>rclone</code> transfers/listings by default (with <code>COLAB_ALLOW_RAW_CLI=1</code> opt-out).</td></tr>
 <tr><td><code>Stop</code></td><td>End of agent turn</td><td>Blocks stopping while an unleased Colab VM remains allocated with no running detached job.</td></tr>
 </tbody>
 </table>
