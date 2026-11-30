@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.5.0"
+SERVER_VERSION = "1.5.1"
 APP_URI = "ui://colab-pilot/dashboard.html"
 VALID_TIERS = {
     "H100-highmem",
@@ -1705,7 +1705,10 @@ def _collect_status_snapshot(
 def tool_colab_dashboard(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     ultra_monthly_cu = float(args.get("ultra_monthly_cu", 25000.0) or 25000.0)
     budget_fraction = float(args.get("budget_fraction", 0.20) or 0.20)
-    snap = _collect_status_snapshot(data_dir, include_telemetry=True, include_alarm=True, force_refresh=False)
+    force_refresh = bool(args.get("force_refresh", False))
+    if force_refresh:
+        _invalidate_status_cache()
+    snap = _collect_status_snapshot(data_dir, include_telemetry=True, include_alarm=True, force_refresh=force_refresh)
     usage = snap["usage"]
     session_list = snap["sessions"]
     job_list = snap["jobs"]
@@ -4667,6 +4670,7 @@ def tool_colab_session_control(data_dir: Path, args: dict[str, Any]) -> dict[str
 TOOLS: list[dict[str, Any]] = [
     {
         "name": "colab_dashboard",
+        "title": "Open Colab Pilot dashboard",
         "description": "Open the interactive Colab Pilot dashboard showing live Compute Unit balance, burn rate, one-fifth monthly Ultra budget guardrail, active sessions, detached jobs, and alarm controls.",
         "inputSchema": {
             "type": "object",
@@ -4674,6 +4678,7 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "ultra_monthly_cu": {"type": "number", "default": 25000},
                 "budget_fraction": {"type": "number", "default": 0.20},
+                "force_refresh": {"type": "boolean", "default": False},
             },
         },
         "_meta": {
@@ -4689,6 +4694,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_status",
+        "title": "Check lightweight Colab status",
         "description": "Return lightweight text-only Compute Unit balance, active sessions, orphans, detached jobs, transfers, leases, and optional telemetry without opening the dashboard UI.",
         "inputSchema": {
             "type": "object",
@@ -4702,9 +4708,11 @@ TOOLS: list[dict[str, Any]] = [
                 "force_refresh": {"type": "boolean", "default": False},
             },
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_allocate_cascade",
+        "title": "Allocate GPU or TPU cascade",
         "description": "Try GPU or TPU tiers in priority order (A100-highmem -> A100 -> G4 -> L4, V5E1, V6E1, or prefer_gpus + high_mem) with orphan cleanup, BF16 verification, and up to 240s budget via automatic 150s async handoff.",
         "inputSchema": {
             "type": "object",
@@ -4722,9 +4730,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_mount_rclone",
+        "title": "Configure or mount rclone Drive",
         "description": "Headlessly configure rclone on a Colab VM (default config_only for direct rclone copy; optional random_seek/streaming FUSE mount with fusermount3 support) and forward .env secrets.",
         "inputSchema": {
             "type": "object",
@@ -4739,9 +4749,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_smart_transfer",
+        "title": "Transfer files across workstation, Drive, and VMs",
         "description": "Complete 3-way transfer hub between workstation, Google Drive, and Colab VMs: upload, download, drive_to_vm, vm_to_drive, drive_to_local, drive_ls, batch files, remote_glob, and multi-VM code_bundle.",
         "inputSchema": {
             "type": "object",
@@ -4781,9 +4793,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["direction"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_fs",
+        "title": "Run REST filesystem operations",
         "description": "Fast pure-HTTP REST filesystem operations on a Colab VM (ls, stat, read_text, read_tail, read_json, mkdir, rm, glob) with zero WebSockets.",
         "inputSchema": {
             "type": "object",
@@ -4799,9 +4813,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session", "action"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_bootstrap",
+        "title": "Bootstrap Colab VM environment",
         "description": "Declarative, idempotent Colab VM provisioner for apt/pip packages, rclone config injection, .env secret forwarding, Drive archive pulls, post commands, and binary verification (detached by default).",
         "inputSchema": {
             "type": "object",
@@ -4835,9 +4851,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_launch_detached",
+        "title": "Launch detached job or Drive watcher",
         "description": "Launch a local, remote, or inline Python/Bash script (or producer-consumer watch_drive daemon) detached via nohup with setup_commands, rolling tail.txt, Drive checkpoint mirroring, and keepalive.",
         "inputSchema": {
             "type": "object",
@@ -4879,9 +4897,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session"],
         },
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_poll_job",
+        "title": "Poll detached job or background task",
         "description": "Poll a detached job (REST status.json + rolling tail.txt + post-teardown Drive fallback), transfer, allocation, shard run, watchdog, or ad-hoc log/PID/artifacts_dir.",
         "inputSchema": {
             "type": "object",
@@ -4900,6 +4920,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_exec",
+        "title": "Run bounded remote command",
         "description": "Execute a bounded (<=120s), non-TTY shell command or Python snippet on a Colab VM with smart SSH routing and automatic WebSocket-drop failover, plus safe PID/glob cleanup.",
         "inputSchema": {
             "type": "object",
@@ -4918,10 +4939,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["session"],
         },
-        "_meta": {"ui": {"visibility": ["model", "app"]}},
+        "_meta": {"ui": {"visibility": ["model"]}},
     },
     {
         "name": "colab_watch",
+        "title": "Control background job watchdog",
         "description": "Start, check status of, or stop an active background stall/error/VM-reachability/Drive-artifact watchdog with optional wakeup alarm and auto-stop.",
         "inputSchema": {
             "type": "object",
@@ -4944,9 +4966,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["action"],
         },
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
     {
         "name": "colab_shard_run",
+        "title": "Run parallel Colab shards",
         "description": "Launch, inspect, or stop parallel isolated-config CPU or GPU Colab shard workers with automatic output download, tar/manifest merge, and guaranteed VM teardown.",
         "inputSchema": {
             "type": "object",
@@ -4967,9 +4991,11 @@ TOOLS: list[dict[str, Any]] = [
                 "keep": {"type": "boolean", "default": False},
             },
         },
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
     {
         "name": "colab_session_control",
+        "title": "Control Colab session lifecycle",
         "description": "Manage Colab session lifecycle controls: restart_kernel (HTTP REST fast-path), get_web_url, adopt_orphan, and refresh_tokens.",
         "inputSchema": {
             "type": "object",
@@ -4983,9 +5009,11 @@ TOOLS: list[dict[str, Any]] = [
             },
             "required": ["action"],
         },
+        "_meta": {"ui": {"visibility": ["model", "app"]}},
     },
     {
         "name": "colab_reset_vram",
+        "title": "Reset zombie VRAM",
         "description": "Clear sys.last_traceback, IPython Out caches, optional globals, and torch.cuda.empty_cache() inside the Jupyter kernel to free zombie VRAM after a crashed cell.",
         "inputSchema": {
             "type": "object",
@@ -5000,6 +5028,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_keep_warm",
+        "title": "Register keep-warm lease",
         "description": "Register or clear a timed keep-warm lease for a Colab session so the Stop CU-leak guardrail allows the turn to end intentionally.",
         "inputSchema": {
             "type": "object",
@@ -5016,6 +5045,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_stop_all",
+        "title": "Stop Colab sessions",
         "description": "Stop one named Colab session or all active Colab sessions, clear leases, and return verified 0.00/hr Compute Unit usage.",
         "inputSchema": {
             "type": "object",
@@ -5028,6 +5058,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "colab_wakeup_alarm",
+        "title": "Control wakeup alarm",
         "description": "Control the escalating multi-voice macOS TTS + chirp wakeup alarm (start, stop, status, test_chirp, self_test).",
         "inputSchema": {
             "type": "object",
@@ -5151,7 +5182,8 @@ def _handle_request(req: dict[str, Any], data_dir: Path) -> None:
             if uri != APP_URI:
                 _send({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32602, "message": f"Unknown resource URI: {uri}"}})
                 return
-            html_path = _plugin_root() / "assets" / "dashboard.html"
+            override_html = os.environ.get("COLAB_PILOT_APP_HTML", "").strip()
+            html_path = Path(override_html) if (override_html and Path(override_html).is_file()) else (_plugin_root() / "assets" / "dashboard.html")
             html_text = html_path.read_text(encoding="utf-8")
             _send(
                 {
@@ -5188,7 +5220,7 @@ def _handle_request(req: dict[str, Any], data_dir: Path) -> None:
                     _ACTIVE_OPS[op_id] = {
                         "op_id": op_id,
                         "tool": name,
-                        "session": str(arguments.get("session") or ""),
+                        "session": str(arguments.get("session") or "") if isinstance(arguments, dict) else "",
                         "started_at": time.time(),
                     }
             try:

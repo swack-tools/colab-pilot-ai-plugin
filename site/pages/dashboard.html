@@ -1,0 +1,85 @@
+<p class="eyebrow">MCP App · ui://colab-pilot/dashboard.html</p>
+<h1>Interactive dashboard<span> visual tour</span></h1>
+<p class="lead">Colab Pilot ships a self-contained 34 KiB SEP-1865 MCP App UI in <code>plugins/colab-pilot/assets/dashboard.html</code> that renders inline inside conversations, in the side pane (<code>aux_pane</code>), or full-page from the sidebar (<code>global</code>).</p>
+
+<nav class="toc" aria-label="On this page">
+<a href="#entrypoints">Host surfaces</a>
+<a href="#views">Six telemetry sections</a>
+<a href="#controls">Action controls</a>
+<a href="#capabilities">Capability gating</a>
+<a href="#protocol">Isolation &amp; contract</a>
+</nav>
+
+<section id="entrypoints">
+<h2>Host surfaces &amp; zero-arg launch</h2>
+<p>Calling <code>colab_dashboard</code> renders <code>ui://colab-pilot/dashboard.html</code> across three host surfaces without extra configuration:</p>
+<ul>
+<li><strong>Inline in chat:</strong> Renders directly in the conversation turn with dynamic height updates via <code>ui/notifications/size-changed</code> (bounded by <code>containerDimensions.maxHeight</code> so inner <code>.wrap</code> scrolling avoids double scrollbars).</li>
+<li><strong>Side pane (<code>aux_pane</code>):</strong> Opens from the "+" menu or automatically updates an open side pane tab titled <em>Colab Pilot</em>.</li>
+<li><strong>Full-page sidebar (<code>global</code>):</strong> Opens from the sidebar without an owning conversation, hiding conversation-only buttons automatically.</li>
+</ul>
+<p>Sidebar and "+" launches invoke <code>colab_dashboard({})</code> with empty arguments and read the 8-second status cache for fast startup, while clicking <strong>Refresh</strong> or finishing a dashboard mutation passes <code>{"force_refresh": true}</code> for a live reload. For local UI iteration without rebuilding, point <code>COLAB_PILOT_APP_HTML</code> at an HTML file on disk.</p>
+</section>
+
+<section id="views">
+<h2>Six live telemetry sections</h2>
+<div class="cards">
+<article><span class="number">01 / KPI STRIP</span><h3>CU balance &amp; budget</h3><p>Displays current Compute Unit balance, live burn rate badge (<code>0.00 CU/hr (Idle)</code> vs active burn), active assignment count, and the one-fifth monthly Ultra budget cap meter.</p></article>
+<article><span class="number">02 / ACTIVE SESSIONS</span><h3>REST VM telemetry</h3><p>Lists named sessions and untracked server orphans with zero-WebSocket HTTP REST meters for GPU %, VRAM, System RAM, CPU + 1m load, and Disk, plus kernel state and warm-lease badges.</p></article>
+<article><span class="number">03 / DETACHED JOBS</span><h3>WebSocket-proof logs</h3><p>Tracks detached <code>nohup</code> jobs with live GPU/VRAM/CPU metrics, horizontally scroll-preserved <code>tail.txt</code> excerpts, REST polling, and post-teardown Drive fallback.</p></article>
+<article><span class="number">04 / ASYNC PIPELINES</span><h3>Cascades, shards &amp; watches</h3><p>Renders in-flight MCP calls, async GPU/TPU cascade allocations, parallel CPU/GPU shard jobs, background watchdogs, and 3-way Drive/VM transfers in real time.</p></article>
+<article><span class="number">05 / SAFETY CONTROLS</span><h3>Guarded lifecycle actions</h3><p>Protects every destructive stop action with a 4-second inline confirmation state (<code>Confirm Stop?</code> / <code>Confirm Stop All?</code>) alongside non-destructive kernel, VRAM, orphan, and lease actions.</p></article>
+<article><span class="number">06 / ALARM &amp; KEEPALIVE</span><h3>Wakeup &amp; lease bar</h3><p>Shows background keepalive daemon PID status and escalating macOS speech + chirp alarm status with immediate <strong>Test Chirp</strong> and <strong>Silence Alarm</strong> controls.</p></article>
+</div>
+</section>
+
+<section id="controls">
+<h2>Interactive button-to-tool mapping</h2>
+<p>Every interactive control calls back into the owning <code>pilot</code> MCP server via <code>tools/call</code> on one of the 9 tools declaring <code>visibility: ["model", "app"]</code>:</p>
+<div class="table-scroll">
+<table>
+<thead><tr><th>Dashboard control</th><th>MCP tool &amp; arguments</th><th>Safety &amp; refresh behavior</th></tr></thead>
+<tbody>
+<tr><td><strong>Refresh</strong></td><td><code>colab_dashboard({"force_refresh": true})</code></td><td>Bypasses the 8-second cache; automatic 12-second background polling pauses whenever a confirmation or mutation is active.</td></tr>
+<tr><td><strong>Flush Zombie VRAM</strong></td><td><code>colab_reset_vram({"session": "&lt;name&gt;"})</code></td><td>Clears <code>sys.last_traceback</code>, IPython <code>Out</code> caches, and CUDA cache, then refreshes the dashboard live.</td></tr>
+<tr><td><strong>Restart Kernel</strong></td><td><code>colab_session_control({"action": "restart_kernel", "session": "&lt;name&gt;"})</code></td><td>Restarts the Jupyter kernel over HTTP REST (with CLI fallback) and forces a live telemetry reload.</td></tr>
+<tr><td><strong>Keep Warm 30m</strong></td><td><code>colab_keep_warm({"session": "&lt;name&gt;", "minutes": 30})</code></td><td>Registers a timed keep-warm lease so the <code>Stop</code> guardrail permits ending the turn intentionally.</td></tr>
+<tr><td><strong>Adopt Orphan</strong></td><td><code>colab_session_control({"action": "adopt_orphan", ...})</code></td><td>Adopts an untracked server endpoint into named session state so lifecycle controls become available.</td></tr>
+<tr><td><strong>Stop VM</strong> / <strong>Stop All VMs</strong></td><td><code>colab_stop_all({"session": "&lt;name&gt;"})</code> or <code>{}</code></td><td>Requires a second click within 4 seconds (<code>Confirm Stop?</code> / <code>Confirm Stop All?</code>); handles both named and <code>untracked:&lt;ep&gt;</code> sessions.</td></tr>
+<tr><td><strong>Poll Status / Allocation / Shard / Watchdog / Transfer</strong></td><td><code>colab_poll_job({"job_id": "&lt;id&gt;", ...})</code></td><td>Fetches latest REST <code>status.json</code>, rolling <code>tail.txt</code>, or Drive fallback metadata and updates the banner.</td></tr>
+<tr><td><strong>Stop Shard</strong> / <strong>Stop Watchdog</strong></td><td><code>colab_shard_run({"action": "stop"})</code> / <code>colab_watch({"action": "stop"})</code></td><td>Protected by a 4-second inline two-step confirmation before terminating local watcher or shard workers.</td></tr>
+<tr><td><strong>Test Chirp</strong> / <strong>Silence Alarm</strong></td><td><code>colab_wakeup_alarm({"action": "test_chirp" | "stop"})</code></td><td>Audition or silence the escalating macOS TTS + wav chirp alarm and summarize playback status cleanly.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section id="capabilities">
+<h2>Surface-gated host capabilities</h2>
+<p>On connect, the dashboard inspects <code>app.getHostCapabilities()</code> so controls adapt cleanly between inline/side-pane conversations and conversation-free global views:</p>
+<div class="table-scroll">
+<table>
+<thead><tr><th>Capability</th><th>Dashboard UI effect</th><th>Host behavior</th></tr></thead>
+<tbody>
+<tr><td><code>serverTools</code></td><td>Enables all server action buttons, 1.5s fallback sync, and 12s activity auto-refresh.</td><td>Calls only tools on the owning <code>pilot</code> server with <code>"app"</code> visibility (at most 2 concurrent calls, under the host limit of 4).</td></tr>
+<tr><td><code>openLinks</code></td><td>Reveals <strong>Open Web UI</strong> on each allocated session card.</td><td>Opens <code>https://colab.research.google.com/...</code> safely in the user's browser via <code>ui/open-link</code>.</td></tr>
+<tr><td><code>updateModelContext</code></td><td>Shows <strong>Attach Snapshot</strong> in conversation surfaces; hidden in <code>global</code> views.</td><td>Pushes a compact CU, session, and job summary pill to the user's next message via <code>ui/update-model-context</code>.</td></tr>
+<tr><td><code>message</code></td><td>Shows <strong>Ask Agent to Debug</strong> on <code>failed</code> or <code>vm_unreachable</code> job cards; hidden in <code>global</code> views.</td><td>Posts a diagnostic prompt naming the failed job and session into the active conversation via <code>ui/message</code>.</td></tr>
+</tbody>
+</table>
+</div>
+</section>
+
+<section id="protocol">
+<h2>SEP-1865 isolation &amp; v1.5.1 contract</h2>
+<ul>
+<li><strong>Single self-contained HTML artifact:</strong> Served at <code>ui://colab-pilot/dashboard.html</code> with MIME type <code>text/html;profile=mcp-app</code> and <code>_meta.ui.prefersBorder: false</code>; contains zero external scripts, styles, fetches, WebSockets, or browser storage calls.</li>
+<li><strong>Origin &amp; protocol hardening:</strong> Rejects <code>null</code> and non-parent <code>postMessage</code> sources, answers unknown host requests with JSON-RPC <code>-32601</code>, cleans up <code>ResizeObserver</code> hooks on teardown/disconnect, and deep-merges live theme and CSS variable updates.</li>
+<li><strong>Race-free concurrency:</strong> Isolates background auto-refresh (<code>autoRefreshInFlight</code>) from user mutations (<code>activeMutation</code> + <code>mutationSeq</code>) while preserving vertical scroll, horizontal job log scroll, and keyboard button focus across re-renders.</li>
+<li><strong>Strict tool boundaries:</strong> Separates 9 <code>["model", "app"]</code> interactive dashboard/status tools from 8 <code>["model"]</code>-only execution, transfer, filesystem, bootstrap, and allocation tools.</li>
+</ul>
+<div class="callout">
+<h3>Explore related references</h3>
+<p>Review all 17 server schemas in the <a href="reference.html#mcp-tools">technical reference</a> or follow client setup steps on the <a href="install.html#antigravity">installation guide →</a></p>
+</div>
+</section>

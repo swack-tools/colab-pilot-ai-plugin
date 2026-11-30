@@ -16,7 +16,7 @@
 <li><strong>0-CU local gate:</strong> Validate archives, manifests, and Python syntax locally before renting any VM.</li>
 <li><strong>0-CU Drive pre-staging:</strong> Stage inputs larger than 24 MiB to Google Drive via <code>colab_smart_transfer</code> (<code>mode="drive_stage"</code>) with zero GPU burn.</li>
 <li><strong>BF16 GPU cascade:</strong> Call <code>colab_allocate_cascade</code> to try <code>A100-highmem → A100 → G4 → L4</code> and probe VRAM, System RAM, and <code>bf16_supported</code>.</li>
-<li><strong>Headless Drive mount:</strong> Mount Drive read-only on the VM via <code>colab_mount_rclone</code> with streaming or random-seek VFS presets.</li>
+<li><strong>Headless Drive configuration &amp; mount:</strong> Configure <code>rclone.conf</code> on the VM via <code>colab_mount_rclone</code> (default <code>config_only</code> for direct <code>rclone copy</code>, or optional <code>random_seek</code> / <code>streaming</code> FUSE mounts with <code>fusermount3</code> support).</li>
 <li><strong>Detached execution &amp; REST polling:</strong> Launch training with <code>colab_launch_detached</code> and monitor progress with <code>colab_poll_job</code> over REST.</li>
 <li><strong>Artifact pull &amp; verified teardown:</strong> Download outputs, call <code>colab_stop_all</code>, and confirm <code>Active assignments: 0</code> (<code>0.00/hr</code>).</li>
 </ol>
@@ -54,5 +54,5 @@
 
 <section id="watchdog">
 <h2>Detached watchdog &amp; escalating wakeup alarm</h2>
-<p>Long runs use <code>colab_launch_detached</code> (which wraps <code>nohup</code>, normalizes <code>\r</code> <code>tqdm</code> progress lines, and writes a 10-second GPU heartbeat JSON) paired with <code>scripts/colab_watchdog.py</code>. When a job finishes, stalls, or fails, <code>colab_wakeup_alarm</code> triggers a macOS multi-voice speech and accelerating chirp alert until acknowledged.</p>
+<p>Long runs use <code>colab_launch_detached</code> (which wraps <code>nohup</code>, normalizes <code>\r</code> <code>tqdm</code> progress lines, and writes a 10-second GPU heartbeat JSON) paired with <code>colab_watch</code> (<code>scripts/colab_watchdog.py</code>). When a job finishes, stalls, or fails, <code>colab_wakeup_alarm</code> triggers a macOS multi-voice speech and accelerating chirp alert until acknowledged.</p>
 </section>

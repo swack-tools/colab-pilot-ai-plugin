@@ -13,7 +13,7 @@
 ## MCP Parameter Cheat Sheet (Strict Schema — Unknown Keys Fail Loudly)
 
 - `colab_status`: `include_telemetry`, `reconcile_orphans`, `unassign_orphans`, `adopt_orphan_as`, `refresh_tokens`, `force_refresh`
-- `colab_dashboard`: `ultra_monthly_cu`, `budget_fraction` (interactive UI)
+- `colab_dashboard`: `ultra_monthly_cu`, `budget_fraction`, `force_refresh` (interactive UI)
 - `colab_allocate_cascade`: `session*`, `tiers` (or `prefer_gpus`), `high_mem`, `per_tier_timeout_seconds`, `require_bf16`, `keep_warm_minutes`, `max_wall_seconds` (`<=240`, auto-async past `150s`), `async_allocate`
 - `colab_bootstrap`: `session*`, `apt_packages`, `pip_packages`, `rclone_config`, `forward_env_keys`, `drive_pulls` (`[{source, dest, extract, extract_dir, exclude}]`), `post_commands`, `verify_bins`, `detached`
 - `colab_mount_rclone`: `session*`, `mode` (`config_only` default | `random_seek` | `streaming`), `remote_name`, `mount_point`, `rclone_conf`, `forward_env_keys`

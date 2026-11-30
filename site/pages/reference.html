@@ -17,7 +17,7 @@
 <table>
 <thead><tr><th>Tool</th><th>Purpose</th><th>Key behavior</th></tr></thead>
 <tbody>
-<tr><td><code>colab_dashboard</code></td><td>Live CU &amp; session telemetry UI</td><td>Reads <code>colab usage</code>, active sessions, detached jobs, keep-warm leases, and alarm state with an 8-second shared cache.</td></tr>
+<tr><td><code>colab_dashboard</code></td><td>Live CU &amp; session telemetry UI</td><td>Reads <code>colab usage</code>, active sessions, allocations, shards, watchdogs, detached jobs, leases, and alarm state (8s cache or <code>force_refresh: true</code>; <code>aux_pane</code> and <code>global</code> entrypoints).</td></tr>
 <tr><td><code>colab_status</code></td><td>Lightweight text-only status</td><td>Returns Compute Unit balance, sessions, orphan reconciliation, and background jobs without opening the dashboard UI.</td></tr>
 <tr><td><code>colab_allocate_cascade</code></td><td>BF16 GPU &amp; TPU cascade</td><td>Tries tiers in priority order with orphan cleanup, probes GPU/VRAM/RAM/BF16, and auto-hands off past 150s up to 240s.</td></tr>
 <tr><td><code>colab_mount_rclone</code></td><td>Headless rclone config &amp; mount</td><td>Configures <code>rclone.conf</code> (<code>config_only</code> default) or mounts Drive with <code>fusermount3</code> and VFS tuning.</td></tr>
@@ -45,9 +45,9 @@
 <table>
 <thead><tr><th>Event</th><th>Trigger</th><th>Enforcement</th></tr></thead>
 <tbody>
-<tr><td><code>SessionStart</code></td><td>New session startup</td><td>Injects a concise summary of active Colab VMs and current Compute Unit burn rate.</td></tr>
-<tr><td><code>PreToolUse</code></td><td>Shell tool invocation</td><td>Blocks TTY-hanging <code>colab</code> commands, raw <code>colab</code> CLI subcommands, and Colab-scoped <code>rclone</code> transfers/listings by default (with <code>COLAB_ALLOW_RAW_CLI=1</code> opt-out).</td></tr>
-<tr><td><code>Stop</code></td><td>End of agent turn</td><td>Blocks stopping while an unleased Colab VM remains allocated with no running detached job.</td></tr>
+<tr><td><code>SessionStart</code></td><td>New session startup</td><td>Injects active session summary and CU burn rate only when the prompt mentions Colab or the workspace owns an active session.</td></tr>
+<tr><td><code>PreToolUse</code></td><td>Shell &amp; MCP tool calls</td><td>Tracks per-conversation Colab session ownership and blocks TTY-hanging <code>colab</code> commands, raw <code>colab</code> CLI calls, and Colab-scoped <code>rclone</code> transfers by default (with <code>COLAB_ALLOW_RAW_CLI=1</code> opt-out).</td></tr>
+<tr><td><code>Stop</code></td><td>End of agent turn</td><td>Blocks stopping only when an unleased Colab VM owned by the current conversation remains allocated with no running detached job (never blocks unrelated workflows).</td></tr>
 </tbody>
 </table>
 </div>
@@ -55,13 +55,13 @@
 
 <section id="dashboard-ui">
 <h2>Interactive MCP App UI</h2>
-<p><code>colab_dashboard</code> renders <code>ui://colab-pilot/dashboard.html</code> (<code>plugins/colab-pilot/assets/dashboard.html</code>) in MCP App-capable clients, displaying real-time Compute Unit balance, one-fifth monthly budget pacing, active VM assignments, detached job logs, and one-click alarm or teardown controls.</p>
+<p><code>colab_dashboard</code> serves <code>ui://colab-pilot/dashboard.html</code> (34 KiB self-contained bundle in <code>plugins/colab-pilot/assets/dashboard.html</code>) across inline chat, <code>aux_pane</code>, and <code>global</code> sidebar surfaces. It enforces <code>visibility: ["model", "app"]</code> boundaries across 9 dashboard-callable tools vs. 8 model-only tools, protects destructive stop buttons with 4-second two-step confirmations, surface-gates <strong>Attach Snapshot</strong> and <strong>Ask Agent to Debug</strong>, and supports local <code>COLAB_PILOT_APP_HTML</code> overrides. <a href="dashboard.html">Take the Dashboard UI tour →</a></p>
 </section>
 
 <section id="architecture">
 <h2>State &amp; repository layout</h2>
 <ul>
-<li><strong>Local state directory:</strong> <code>~/.colab-pilot/</code> stores keep-warm leases, alarm state, and cached telemetry snapshots (override with <code>COLAB_PILOT_STATE_DIR</code>).</li>
+<li><strong>Local state directory:</strong> <code>~/.cache/colab-pilot/</code> stores keep-warm leases, alarm state, detached jobs, and cached telemetry snapshots (override via <code>CLAUDE_PLUGIN_DATA</code>, <code>PLUGIN_DATA</code>, or <code>--data-dir</code>).</li>
 <li><strong>Plugin root:</strong> <code>plugins/colab-pilot/</code> holds <code>.antigravity-plugin/</code>, <code>.claude-plugin/</code>, <code>.codex-plugin/</code>, <code>skills/</code>, <code>agents/</code>, <code>rules/</code>, <code>hooks/</code>, <code>scripts/</code>, and <code>assets/</code>.</li>
 <li><strong>Catalog &amp; API metadata:</strong> <code>catalog-info.json</code> and <code>api/colab-pilot/tools.json</code> provide machine-readable capability specs for the <a href="https://ai.swacktech.com/plugins/colab-pilot/">Swack Tools Marketplace</a>.</li>
 </ul>
@@ -70,8 +70,8 @@
 <section id="ci-and-packaging">
 <h2>Local CI &amp; deterministic packaging</h2>
 <p>Validate manifests, run unit and MCP protocol tests, build the documentation site, and verify deterministic release archives locally:</p>
-<pre><code>python3 scripts/check_plugin.py
-python3 -m unittest discover -s tests -v
-python3 scripts/package_release.py dist
-python3 site/build.py build/site &amp;&amp; python3 site/check.py build/site</code></pre>
+<pre><code>python3 -B scripts/check_plugin.py
+python3 -B -m unittest discover -s tests -v
+python3 -B scripts/package_release.py dist
+python3 -B site/build.py build/site &amp;&amp; python3 -B site/check.py build/site</code></pre>
 </section>

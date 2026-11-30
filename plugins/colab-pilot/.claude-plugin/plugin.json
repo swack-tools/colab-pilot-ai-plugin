@@ -1,6 +1,6 @@
 {
   "name": "colab-pilot",
-  "version": "1.5.0",
+  "version": "1.5.1",
   "displayName": "Colab Pilot",
   "description": "Zero-waste Google Colab orchestration with GPU cascade provisioning, Drive staging, detached jobs, and Compute Unit leak hooks.",
   "author": {

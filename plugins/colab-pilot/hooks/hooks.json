@@ -13,7 +13,7 @@
     ],
     "PreToolUse": [
       {
-        "matcher": "run_command|Bash",
+        "matcher": "run_command|Bash|mcp__.*colab.*",
         "hooks": [
           {
             "type": "command",

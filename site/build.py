@@ -26,6 +26,10 @@ PAGES = {
         "Colab Pilot — Zero-waste Google Colab orchestration",
         "Orchestrate Google Colab GPUs and CPU shards from Antigravity, Claude Code, and Codex with zero wasted Compute Units.",
     ),
+    "dashboard": (
+        "Dashboard UI — Colab Pilot",
+        "Tour the bundled SEP-1865 MCP App dashboard: live Compute Unit burn, HTTP REST session telemetry, detached jobs, two-step confirmations, and host capability gating.",
+    ),
     "install": (
         "Install and connect — Colab Pilot",
         "Install Colab Pilot in Antigravity, Claude Code, Claude Desktop, and Codex, and configure headless Google Drive staging.",
@@ -42,6 +46,7 @@ PAGES = {
 
 NAV_ITEMS = [
     ("index", "Overview"),
+    ("dashboard", "Dashboard UI"),
     ("install", "Install"),
     ("workflows", "Workflows"),
     ("reference", "Reference"),

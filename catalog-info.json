@@ -454,10 +454,10 @@
       "id": "hook-stop",
       "capability_refs": ["hook:Stop:0:0"],
       "title": "Prevent orphaned Compute Unit burn on turn end",
-      "input_or_trigger": "Finish a turn while an unleased Colab VM is still running.",
+      "input_or_trigger": "Finish a turn while an unleased Colab VM owned by the current conversation is still running.",
       "platform": "claude-code",
       "prerequisites": ["Enable Colab Pilot lifecycle hooks."],
-      "expected_behavior": "Block stopping and instruct the agent to call colab_stop_all or colab_keep_warm.",
+      "expected_behavior": "Block stopping only for sessions owned by the current conversation and instruct the agent to call colab_stop_all or colab_keep_warm.",
       "sources": [
         {
           "path": "docs/reference.md",
@@ -472,7 +472,7 @@
   "platforms": {
     "antigravity": {
       "status": "documented",
-      "notes": "Install with agy plugin install https://github.com/swack-tools/colab-pilot-ai-plugin and invoke /colab-pilot, /colab-train, /colab-shard-cpu, or /colab-watch.",
+      "notes": "Install with agy plugin install https://github.com/swack-tools/colab-pilot-ai-plugin/tree/main/plugins/colab-pilot and invoke /colab-pilot, /colab-train, /colab-shard-cpu, or /colab-watch.",
       "sources": [
         {
           "path": "docs/usage.md",
@@ -531,7 +531,7 @@
         "path": "plugins/colab-pilot/hooks/hooks.json",
         "pointer": "/hooks/SessionStart/0/hooks/0"
       },
-      "description": "Report active Colab sessions and Compute Unit burn rate when a session starts.",
+      "description": "Report active Colab sessions and Compute Unit burn rate only for Colab-relevant prompts or workspaces owning an active session.",
       "sources": [
         {
           "path": "docs/reference.md",
@@ -546,7 +546,7 @@
         "path": "plugins/colab-pilot/hooks/hooks.json",
         "pointer": "/hooks/PreToolUse/0/hooks/0"
       },
-      "description": "Block interactive TTY colab commands, invalid GPU tiers, and direct uploads larger than 30 MiB.",
+      "description": "Track per-conversation session ownership and block interactive TTY colab commands, raw colab calls, invalid GPU tiers, and direct uploads larger than 30 MiB.",
       "sources": [
         {
           "path": "docs/reference.md",
@@ -561,7 +561,7 @@
         "path": "plugins/colab-pilot/hooks/hooks.json",
         "pointer": "/hooks/Stop/0/hooks/0"
       },
-      "description": "Block ending a turn while an unleased Colab VM remains allocated with no running detached job.",
+      "description": "Block ending a turn while an unleased Colab VM owned by the current conversation remains allocated with no running detached job.",
       "sources": [
         {
           "path": "docs/reference.md",

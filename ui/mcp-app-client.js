@@ -20,6 +20,7 @@ export class App {
     this._nextId = 1;
     this._pending = new Map();
     this._initialized = false;
+    this._cleanupResize = null;
     this._hostCapabilities = undefined;
     this._hostInfo = undefined;
     this._hostContext = undefined;
@@ -30,7 +31,10 @@ export class App {
     this.onhostcontextchanged = undefined;
     this.onteardown = undefined;
     this._onMessage = (ev) => {
-      const msg = ev.data;
+      if (typeof window !== 'undefined' && window.parent && window.parent !== window && ev?.source !== window.parent) {
+        return;
+      }
+      const msg = ev?.data;
       if (!msg || typeof msg !== 'object' || msg.jsonrpc !== '2.0') return;
       if (msg.id !== undefined && msg.method === undefined) {
         const p = this._pending.get(msg.id);
@@ -45,8 +49,24 @@ export class App {
           this._post({ jsonrpc: '2.0', id: msg.id, result: {} });
         } else if (msg.method === 'ui/resource-teardown') {
           Promise.resolve(this.onteardown ? this.onteardown(msg.params || {}) : {})
-            .then((r) => this._post({ jsonrpc: '2.0', id: msg.id, result: r || {} }))
-            .catch((e) => this._post({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: String(e?.message || e) } }));
+            .then((r) => {
+              this._post({ jsonrpc: '2.0', id: msg.id, result: r || {} });
+              this._cleanupResize?.();
+              this._cleanupResize = null;
+              this._rejectAllPending('View closed');
+            })
+            .catch((e) => {
+              this._post({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: String(e?.message || e) } });
+              this._cleanupResize?.();
+              this._cleanupResize = null;
+              this._rejectAllPending('View closed');
+            });
+        } else {
+          this._post({
+            jsonrpc: '2.0',
+            id: msg.id,
+            error: { code: -32601, message: `Method not found: ${msg.method}` },
+          });
         }
         return;
       }
@@ -56,10 +76,36 @@ export class App {
       else if (msg.method === 'ui/notifications/tool-result') this.ontoolresult?.(params);
       else if (msg.method === 'ui/notifications/tool-cancelled') this.ontoolcancelled?.(params);
       else if (msg.method === 'ui/notifications/host-context-changed') {
-        this._hostContext = { ...(this._hostContext || {}), ...params };
+        const prev = this._hostContext || {};
+        const nextStyles = params.styles
+          ? {
+              ...(prev.styles || {}),
+              ...params.styles,
+              variables: {
+                ...(prev.styles?.variables || {}),
+                ...(params.styles?.variables || {}),
+              },
+            }
+          : prev.styles;
+        const nextDims = params.containerDimensions
+          ? { ...(prev.containerDimensions || {}), ...params.containerDimensions }
+          : prev.containerDimensions;
+        this._hostContext = {
+          ...prev,
+          ...params,
+          ...(nextStyles ? { styles: nextStyles } : {}),
+          ...(nextDims ? { containerDimensions: nextDims } : {}),
+        };
         this.onhostcontextchanged?.(params);
       }
     };
+  }
+
+  _rejectAllPending(reason) {
+    for (const [, p] of this._pending) {
+      p.reject(new Error(reason));
+    }
+    this._pending.clear();
   }
 
   _post(payload) {
@@ -96,6 +142,16 @@ export class App {
 
   async openLink({ url }) {
     return this.request('ui/open-link', { url });
+  }
+
+  async sendMessage({ role = 'user', content, _meta }) {
+    const params = _meta ? { role, content, _meta } : { role, content };
+    return this.request('ui/message', params);
+  }
+
+  async updateModelContext({ content, structuredContent }) {
+    const params = structuredContent !== undefined ? { content, structuredContent } : { content };
+    return this.request('ui/update-model-context', params);
   }
 
   sendSizeChanged({ width, height }) {
@@ -146,6 +202,18 @@ export class App {
     this._hostContext = res?.hostContext;
     this.notification('ui/notifications/initialized', {});
     this._initialized = true;
-    if (this.options?.autoResize) this.setupSizeChangedNotifications();
+    if (this.options?.autoResize) {
+      this._cleanupResize?.();
+      this._cleanupResize = this.setupSizeChangedNotifications();
+    }
+  }
+
+  disconnect() {
+    this._cleanupResize?.();
+    this._cleanupResize = null;
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('message', this._onMessage);
+    }
+    this._rejectAllPending('Disconnected');
   }
 }

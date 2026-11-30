@@ -26,6 +26,6 @@ The bundled `pilot` MCP server exposes 17 tools with strict parameter validation
 
 ## Lifecycle hooks
 
-- **SessionStart**: Summarizes active Colab sessions and Compute Unit burn rate when sessions exist.
-- **PreToolUse**: Blocks interactive TTY `colab` commands, raw `colab` command-line calls, and Colab-scoped `rclone` transfers or listings by default (with `COLAB_ALLOW_RAW_CLI=1` opt-out), redirecting each call to the matching MCP tool.
-- **Stop**: Prevents ending a turn while an unleased Colab VM remains allocated with no running detached job.
+- **SessionStart**: Summarizes active Colab sessions and Compute Unit burn rate only when the initial prompt mentions Colab or the current workspace owns an active session.
+- **PreToolUse**: Tracks per-conversation Colab session ownership and blocks interactive TTY `colab` commands, raw `colab` command-line calls, and Colab-scoped `rclone` transfers or listings by default (with `COLAB_ALLOW_RAW_CLI=1` opt-out), redirecting each call to the matching MCP tool.
+- **Stop**: Prevents ending a turn while an unleased Colab VM owned by the current conversation remains allocated with no running detached job.

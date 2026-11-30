@@ -1,11 +1,15 @@
 #!/usr/bin/env python3
-"""Antigravity lifecycle hooks for Colab Pilot.
+"""Lifecycle hooks for Colab Pilot.
 
 Handles:
-  - session-start: Injects compact Colab session/CU status if sessions are active.
-  - pre-tool-use:  Guards against TTY-hanging `colab` commands, invalid `--gpu`
-                   tiers (silent A100 fallback), and >30 MiB `colab upload`.
-  - stop:          Prevents ending a turn with unleased live Colab VMs burning CUs.
+  - session-start: Injects compact Colab session/CU status only for Colab-relevant
+                   prompts or workspaces owning an active session.
+  - pre-tool-use:  Tracks per-conversation/workspace Colab session ownership on MCP
+                   and CLI tool calls, and blocks TTY-hanging `colab` commands, raw
+                   `colab` / Colab-scoped `rclone` CLI calls, invalid `--gpu` tiers,
+                   and >30 MiB `colab upload`.
+  - stop:          Prevents ending a turn when unleased live Colab VMs owned by
+                   THIS conversation remain running with no detached job or lease.
 """
 
 from __future__ import annotations
@@ -17,14 +21,28 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
+from typing import Iterable
 
 VALID_GPU_TIERS = {"T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
 TTY_SUBCOMMANDS = {"drivemount", "auth", "pay"}
 MAX_DIRECT_UPLOAD_BYTES = 30 * 1024 * 1024
 RCLONE_INTERCEPT_SUBCMDS = {"copy", "copyto", "sync", "ls", "lsf", "lsl", "lsjson", "mkdir"}
 RCLONE_ALWAYS_ALLOW_SUBCMDS = {"config", "version", "listremotes", "about", "help"}
+OWNERSHIP_TTL_SEC = 86400.0
+TRANSCRIPT_TAIL_BYTES = 2 * 1024 * 1024
+MUTATING_COLAB_TOOLS = {
+    "colab_allocate_cascade",
+    "colab_launch_detached",
+    "colab_bootstrap",
+    "colab_mount_rclone",
+    "colab_exec",
+    "colab_shard_run",
+    "colab_smart_transfer",
+    "colab_session_control",
+}
 
 RAW_COLAB_MCP_HINTS: dict[str, str] = {
     "usage": "Use MCP tool `colab_status()` (fast JSON) or `colab_dashboard()` (interactive UI).",
@@ -76,6 +94,359 @@ def _read_json(path: Path, default: object) -> object:
         return default
 
 
+def _write_json_atomic(path: Path, obj: object) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(obj, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(payload)
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def _extract_conv_id(payload: dict) -> str:
+    return str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+
+
+def _extract_workspaces(payload: dict) -> list[str]:
+    candidates: list[str] = []
+    wp = payload.get("workspacePaths")
+    if isinstance(wp, list):
+        for item in wp:
+            if isinstance(item, str) and item.strip():
+                candidates.append(item.strip())
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip():
+        candidates.append(cwd.strip())
+    seen: set[str] = set()
+    out: list[str] = []
+    for cand in candidates:
+        norm = os.path.realpath(os.path.expanduser(cand))
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def _extract_transcript_path(payload: dict) -> Path | None:
+    raw = str(payload.get("transcriptPath") or payload.get("transcript_path") or "").strip()
+    if not raw:
+        return None
+    p = Path(os.path.expanduser(raw))
+    return p if p.is_file() else None
+
+
+def _unquote_json_str(val: object) -> str:
+    if isinstance(val, str):
+        cur = val.strip()
+        for _ in range(2):
+            if len(cur) >= 2 and cur[0] == '"' and cur[-1] == '"':
+                try:
+                    decoded = json.loads(cur)
+                except Exception:
+                    break
+                if isinstance(decoded, str):
+                    cur = decoded.strip()
+                    continue
+            break
+        return cur
+    return "" if val is None else str(val).strip()
+
+
+def _parse_json_obj(val: object) -> dict:
+    if isinstance(val, dict):
+        return val
+    if isinstance(val, str):
+        cur: object = val.strip()
+        for _ in range(2):
+            if isinstance(cur, str) and cur:
+                try:
+                    cur = json.loads(cur)
+                except Exception:
+                    return {}
+            if isinstance(cur, dict):
+                return cur
+    return {}
+
+
+def _prune_ownership(raw: object, now: float) -> dict[str, dict[str, dict]]:
+    cutoff = now - OWNERSHIP_TTL_SEC
+    cleaned: dict[str, dict[str, dict]] = {"conversations": {}, "workspaces": {}}
+    if not isinstance(raw, dict):
+        return cleaned
+    for bucket in ("conversations", "workspaces"):
+        src = raw.get(bucket)
+        if not isinstance(src, dict):
+            continue
+        dst: dict[str, dict] = {}
+        for key, entry in src.items():
+            if not isinstance(entry, dict) or not str(key).strip():
+                continue
+            sess_out = {
+                str(s): float(ts)
+                for s, ts in (entry.get("sessions") or {}).items()
+                if str(s).strip() and isinstance(ts, (int, float)) and float(ts) >= cutoff
+            } if isinstance(entry.get("sessions"), dict) else {}
+            pfx_out = {
+                str(p): float(ts)
+                for p, ts in (entry.get("prefixes") or {}).items()
+                if str(p).strip() and isinstance(ts, (int, float)) and float(ts) >= cutoff
+            } if isinstance(entry.get("prefixes"), dict) else {}
+            if sess_out or pfx_out:
+                dst[str(key)] = {"sessions": sess_out, "prefixes": pfx_out, "updated_at": float(entry.get("updated_at") or now)}
+        cleaned[bucket] = dst
+    return cleaned
+
+
+def _apply_ownership_event(
+    conv_entry: dict,
+    ws_entries: list[dict],
+    tool_name: str,
+    tool_args: dict,
+    ts: float,
+    all_ws_entries: list[dict] | None = None,
+) -> bool:
+    if not tool_name or not isinstance(tool_args, dict):
+        return False
+
+    sessions_map = conv_entry.setdefault("sessions", {})
+    prefixes_map = conv_entry.setdefault("prefixes", {})
+
+    if tool_name == "colab_stop_all":
+        target = str(tool_args.get("session") or "").strip()
+        if target:
+            sessions_map.pop(target, None)
+            for we in (all_ws_entries if all_ws_entries is not None else ws_entries):
+                if isinstance(we.get("sessions"), dict):
+                    we["sessions"].pop(target, None)
+        else:
+            sessions_map.clear()
+            prefixes_map.clear()
+        conv_entry["updated_at"] = ts
+        return True
+
+    if tool_name not in MUTATING_COLAB_TOOLS:
+        return False
+
+    if tool_name == "colab_shard_run":
+        action = str(tool_args.get("action") or "start").strip().lower()
+        prefix = str(tool_args.get("prefix") or "colab-shard").strip()
+        if action == "stop":
+            explicit_prefix = str(tool_args.get("prefix") or "").strip()
+            if explicit_prefix:
+                prefixes_map.pop(explicit_prefix, None)
+                for we in (all_ws_entries if all_ws_entries is not None else ws_entries):
+                    if isinstance(we.get("prefixes"), dict):
+                        we["prefixes"].pop(explicit_prefix, None)
+            else:
+                prefixes_map.clear()
+            conv_entry["updated_at"] = ts
+            return True
+        if prefix:
+            prefixes_map[prefix] = ts
+            for we in ws_entries:
+                we.setdefault("prefixes", {})[prefix] = ts
+                we["updated_at"] = ts
+            conv_entry["updated_at"] = ts
+            return True
+        return False
+
+    if tool_name == "colab_session_control":
+        if str(tool_args.get("action") or "").strip().lower() != "adopt_orphan":
+            return False
+
+    if tool_name == "colab_smart_transfer":
+        has_sess = bool(str(tool_args.get("session") or "").strip())
+        sess_list = tool_args.get("sessions")
+        has_list = isinstance(sess_list, list) and any(isinstance(x, str) and x.strip() for x in sess_list)
+        if not has_sess and not has_list:
+            return False
+
+    names: list[str] = []
+    single = str(tool_args.get("session") or "").strip()
+    if single:
+        names.append(single)
+    multi = tool_args.get("sessions")
+    if isinstance(multi, list):
+        for item in multi:
+            if isinstance(item, str) and item.strip() and item.strip() not in names:
+                names.append(item.strip())
+
+    if not names:
+        return False
+
+    for name in names:
+        sessions_map[name] = ts
+        for we in ws_entries:
+            we.setdefault("sessions", {})[name] = ts
+            we["updated_at"] = ts
+    conv_entry["updated_at"] = ts
+    return True
+
+
+def _load_ownership(now: float | None = None) -> dict[str, dict[str, dict]]:
+    ts = time.time() if now is None else now
+    path = _data_dir() / "conversation_sessions.json"
+    return _prune_ownership(_read_json(path, {}), ts)
+
+
+def _record_colab_tool_ownership(conv_id: str, workspaces: list[str], tool_name: str, tool_args: dict) -> None:
+    if not conv_id and not workspaces:
+        return
+    now = time.time()
+    path = _data_dir() / "conversation_sessions.json"
+    data = _prune_ownership(_read_json(path, {}), now)
+    convs = data["conversations"]
+    ws_map = data["workspaces"]
+
+    conv_entry = convs.setdefault(conv_id, {"sessions": {}, "prefixes": {}, "updated_at": now}) if conv_id else {}
+    ws_entries = [ws_map.setdefault(ws, {"sessions": {}, "prefixes": {}, "updated_at": now}) for ws in workspaces]
+    all_ws_entries = list(ws_map.values())
+
+    changed = _apply_ownership_event(conv_entry, ws_entries, tool_name, tool_args, now, all_ws_entries=all_ws_entries)
+    if not changed:
+        return
+
+    for bucket in (convs, ws_map):
+        empty_keys = [k for k, v in bucket.items() if not v.get("sessions") and not v.get("prefixes")]
+        for k in empty_keys:
+            bucket.pop(k, None)
+
+    _write_json_atomic(path, data)
+
+
+def _parse_colab_subcmd_and_session(args: list[str]) -> tuple[str, str]:
+    i = 0
+    subcmd = ""
+    sub_args: list[str] = []
+    while i < len(args):
+        a = args[i]
+        if a in {"--client-oauth-config", "-c", "--config", "--auth"}:
+            i += 2
+            continue
+        if a.startswith("--auth=") or a.startswith("--config=") or a.startswith("-c="):
+            i += 1
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        subcmd = a
+        sub_args = args[i + 1 :]
+        break
+
+    sess = ""
+    j = 0
+    while j < len(sub_args):
+        tok = sub_args[j]
+        if tok in {"-s", "--session"} and j + 1 < len(sub_args):
+            sess = sub_args[j + 1].strip()
+            break
+        if tok.startswith("--session="):
+            sess = tok.split("=", 1)[1].strip()
+            break
+        if tok.startswith("-s=") and len(tok) > 3:
+            sess = tok.split("=", 1)[1].strip()
+            break
+        j += 1
+    return subcmd, sess
+
+
+def _apply_shell_cli_ownership(conv_entry: dict, ws_entries: list[dict], cmd: str, ts: float, all_ws_entries: list[dict] | None = None) -> None:
+    if "colab" not in cmd:
+        return
+    for seg in _split_shell_segments(cmd):
+        parsed = _parse_cli_invocation(seg)
+        if not parsed:
+            continue
+        exe, args, _env_prefix, _raw_seg = parsed
+        if exe != "colab":
+            continue
+        subcmd, sess = _parse_colab_subcmd_and_session(args)
+        if subcmd in {"new", "run"} and sess:
+            _apply_ownership_event(conv_entry, ws_entries, "colab_allocate_cascade", {"session": sess}, ts, all_ws_entries=all_ws_entries)
+        elif subcmd == "stop":
+            stop_args = {"session": sess} if sess else {}
+            _apply_ownership_event(conv_entry, ws_entries, "colab_stop_all", stop_args, ts, all_ws_entries=all_ws_entries)
+
+
+def _sessions_from_transcript(transcript_path: Path | None) -> tuple[set[str], set[str]]:
+    if not transcript_path or not transcript_path.is_file():
+        return set(), set()
+    try:
+        size = transcript_path.stat().st_size
+        with open(transcript_path, "rb") as f:
+            if size > TRANSCRIPT_TAIL_BYTES:
+                f.seek(size - TRANSCRIPT_TAIL_BYTES)
+                f.readline()  # discard partial leading line
+            raw_text = f.read().decode("utf-8", errors="replace")
+    except Exception:
+        return set(), set()
+
+    conv_entry: dict = {"sessions": {}, "prefixes": {}}
+    now = time.time()
+    for ln in raw_text.splitlines():
+        ln = ln.strip()
+        if not ln:
+            continue
+        try:
+            entry = json.loads(ln)
+        except Exception:
+            continue
+        if not isinstance(entry, dict):
+            continue
+
+        # Antigravity transcript tool_calls schema
+        tcalls = entry.get("tool_calls")
+        if isinstance(tcalls, list):
+            for tc in tcalls:
+                if not isinstance(tc, dict):
+                    continue
+                cname = _unquote_json_str(tc.get("name"))
+                cargs = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+                if cname == "call_mcp_tool":
+                    tname = _unquote_json_str(cargs.get("ToolName"))
+                    targs = _parse_json_obj(cargs.get("Arguments"))
+                    if tname.startswith("colab_"):
+                        _apply_ownership_event(conv_entry, [], tname, targs, now)
+                elif cname in {"run_command", "Bash"}:
+                    cmd = str(cargs.get("CommandLine") or cargs.get("command") or "")
+                    _apply_shell_cli_ownership(conv_entry, [], cmd, now)
+
+        # Claude Code / Codex transcript content blocks schema
+        msg_obj = entry.get("message")
+        content_blocks = msg_obj.get("content") if isinstance(msg_obj, dict) else entry.get("content")
+        if isinstance(content_blocks, list):
+            for blk in content_blocks:
+                if not isinstance(blk, dict) or blk.get("type") != "tool_use":
+                    continue
+                bname = str(blk.get("name") or "")
+                binput = blk.get("input") if isinstance(blk.get("input"), dict) else {}
+                if "colab_" in bname:
+                    tname = bname.rsplit("__", 1)[-1] if "__" in bname else bname
+                    _apply_ownership_event(conv_entry, [], tname, binput, now)
+                elif bname == "Bash":
+                    cmd = str(binput.get("command") or "")
+                    _apply_shell_cli_ownership(conv_entry, [], cmd, now)
+
+    return set(conv_entry["sessions"].keys()), set(conv_entry["prefixes"].keys())
+
+
+def _match_owned_sessions(active_names: Iterable[str], owned_names: set[str], owned_prefixes: set[str]) -> list[str]:
+    if not owned_names and not owned_prefixes:
+        return []
+    matched: list[str] = []
+    for name in active_names:
+        if name in owned_names or any(name == pfx or name.startswith(f"{pfx}-") for pfx in owned_prefixes):
+            matched.append(name)
+    return matched
+
+
 def _active_leases() -> dict[str, dict]:
     raw = _read_json(_data_dir() / "kept_sessions.json", {})
     if not isinstance(raw, dict):
@@ -98,11 +469,24 @@ def _active_detached_sessions() -> set[str]:
 
 def handle_session_start(payload: dict) -> dict:
     sessions = _read_json(_sessions_file(), {})
-    usage_cache = _read_json(_data_dir() / "usage_cache.json", {})
-    has_local_sessions = isinstance(sessions, dict) and len(sessions) > 0
-    has_cached_active = isinstance(usage_cache, dict) and int(usage_cache.get("active_assignments", 0) or 0) > 0
+    if not isinstance(sessions, dict) or not sessions:
+        return {}
 
-    if not has_local_sessions and not has_cached_active:
+    ownership = _load_ownership()
+    ws_map = ownership.get("workspaces") or {}
+    ws_owned_names: set[str] = set()
+    ws_owned_prefixes: set[str] = set()
+    for ws in _extract_workspaces(payload):
+        we = ws_map.get(ws)
+        if isinstance(we, dict):
+            ws_owned_names.update((we.get("sessions") or {}).keys())
+            ws_owned_prefixes.update((we.get("prefixes") or {}).keys())
+
+    ws_owned_active = _match_owned_sessions(sessions.keys(), ws_owned_names, ws_owned_prefixes)
+    last_input = str(payload.get("lastUserInput") or payload.get("prompt") or "")
+    mentions_colab = bool(re.search(r"(?i)(?:^|[\s/$-])colab(?:[-_]|\b)|\.ipynb\b", last_input))
+
+    if not ws_owned_active and not mentions_colab:
         return {}
 
     colab_bin = _resolve_colab_bin()
@@ -115,7 +499,7 @@ def handle_session_start(payload: dict) -> dict:
         except Exception:
             pass
 
-    names = list(sessions.keys()) if isinstance(sessions, dict) else []
+    names = list(sessions.keys()) if mentions_colab else ws_owned_active
     msg = (
         f"Colab Pilot active: local sessions={names or 'none'}"
         + (f" ({usage_line})" if usage_line else "")
@@ -256,7 +640,7 @@ def _check_colab_args(args: list[str], raw_segment: str, full_cmd: str, allow_ra
     return None
 
 
-def _check_rclone_args(args: list[str], raw_segment: str, allow_raw_cli: bool) -> str | None:
+def _check_rclone_args(args: list[str], raw_segment: str, allow_raw_cli: bool, conv_owns_colab: bool = False) -> str | None:
     if allow_raw_cli:
         return None
     subcmd = ""
@@ -268,11 +652,15 @@ def _check_rclone_args(args: list[str], raw_segment: str, allow_raw_cli: bool) -
     if not subcmd or subcmd in RCLONE_ALWAYS_ALLOW_SUBCMDS or subcmd not in RCLONE_INTERCEPT_SUBCMDS:
         return None
 
-    sessions = _read_json(_sessions_file(), {})
-    has_active_session = isinstance(sessions, dict) and len(sessions) > 0
     low = raw_segment.lower()
-    is_colab_path = ("colab notebooks" in low) or ("colab_pilot_cache" in low)
-    if not has_active_session and not is_colab_path:
+    is_colab_path = (
+        ("colab notebooks" in low)
+        or ("colab_pilot_cache" in low)
+        or ("gdrive_root:" in low)
+        or ("colab_gdrive_root.conf" in low)
+        or bool(re.search(r"--config(?:=|\s+)\S*colab", low))
+    )
+    if not is_colab_path and not (conv_owns_colab and "gdrive" in low):
         return None
 
     if subcmd in {"ls", "lsf", "lsl", "lsjson"}:
@@ -288,19 +676,60 @@ def _check_rclone_args(args: list[str], raw_segment: str, allow_raw_cli: bool) -
     )
 
 
+def _conv_owns_active_colab(conv_id: str, workspaces: list[str]) -> bool:
+    sessions = _read_json(_sessions_file(), {})
+    if not isinstance(sessions, dict) or not sessions:
+        return False
+    ownership = _load_ownership()
+    owned_names: set[str] = set()
+    owned_prefixes: set[str] = set()
+    convs = ownership.get("conversations") or {}
+    if conv_id and isinstance(convs.get(conv_id), dict):
+        owned_names.update((convs[conv_id].get("sessions") or {}).keys())
+        owned_prefixes.update((convs[conv_id].get("prefixes") or {}).keys())
+    ws_map = ownership.get("workspaces") or {}
+    for ws in workspaces:
+        if isinstance(ws_map.get(ws), dict):
+            owned_names.update((ws_map[ws].get("sessions") or {}).keys())
+            owned_prefixes.update((ws_map[ws].get("prefixes") or {}).keys())
+    return bool(_match_owned_sessions(sessions.keys(), owned_names, owned_prefixes))
+
+
 def handle_pre_tool_use(payload: dict) -> dict:
+    conv_id = _extract_conv_id(payload)
+    workspaces = _extract_workspaces(payload)
     tool_call = payload.get("toolCall") or {}
+
+    # Track Antigravity MCP tool ownership (always allow)
     if tool_call:
-        if tool_call.get("name") != "run_command":
+        tc_name = str(tool_call.get("name") or "")
+        if tc_name == "call_mcp_tool":
+            tc_args = tool_call.get("args") or {}
+            if isinstance(tc_args, dict):
+                srv = _unquote_json_str(tc_args.get("ServerName"))
+                tname = _unquote_json_str(tc_args.get("ToolName"))
+                targs = _parse_json_obj(tc_args.get("Arguments"))
+                if tname.startswith("colab_") or "colab-pilot" in srv:
+                    _record_colab_tool_ownership(conv_id, workspaces, tname, targs)
+            return {"decision": "allow"}
+        if tc_name != "run_command":
             return {"decision": "allow"}
         cmd = str((tool_call.get("args") or {}).get("CommandLine") or "")
     else:
-        if payload.get("tool_name") != "Bash":
+        tool_name = str(payload.get("tool_name") or "")
+        if tool_name.startswith("mcp__") and "colab_" in tool_name:
+            tname = tool_name.rsplit("__", 1)[-1]
+            targs = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
+            _record_colab_tool_ownership(conv_id, workspaces, tname, targs)
+            return {"decision": "allow"}
+        if tool_name != "Bash":
             return {"decision": "allow"}
         cmd = str((payload.get("tool_input") or {}).get("command") or "")
+
     if "colab" not in cmd and "rclone" not in cmd:
         return {"decision": "allow"}
 
+    conv_owns_colab = _conv_owns_active_colab(conv_id, workspaces)
     for seg in _split_shell_segments(cmd):
         parsed = _parse_cli_invocation(seg)
         if not parsed:
@@ -309,10 +738,17 @@ def handle_pre_tool_use(payload: dict) -> dict:
         allow_raw = _raw_cli_allowed(env_prefix)
         if exe == "colab":
             reason = _check_colab_args(args, raw_seg, cmd, allow_raw)
+            if reason:
+                return {"decision": "deny", "reason": reason}
+            subcmd, sess = _parse_colab_subcmd_and_session(args)
+            if subcmd in {"new", "run"} and sess:
+                _record_colab_tool_ownership(conv_id, workspaces, "colab_allocate_cascade", {"session": sess})
+            elif subcmd == "stop":
+                _record_colab_tool_ownership(conv_id, workspaces, "colab_stop_all", {"session": sess} if sess else {})
         else:
-            reason = _check_rclone_args(args, raw_seg, allow_raw)
-        if reason:
-            return {"decision": "deny", "reason": reason}
+            reason = _check_rclone_args(args, raw_seg, allow_raw, conv_owns_colab=conv_owns_colab)
+            if reason:
+                return {"decision": "deny", "reason": reason}
 
     return {"decision": "allow"}
 
@@ -327,9 +763,23 @@ def handle_stop(payload: dict) -> dict:
     if not isinstance(sessions, dict) or not sessions:
         return {"decision": "stop"}
 
+    conv_id = _extract_conv_id(payload)
+    ownership = _load_ownership()
+    convs = ownership.get("conversations") or {}
+    if conv_id and isinstance(convs.get(conv_id), dict):
+        c_entry = convs[conv_id]
+        owned_names = set((c_entry.get("sessions") or {}).keys())
+        owned_prefixes = set((c_entry.get("prefixes") or {}).keys())
+    else:
+        owned_names, owned_prefixes = _sessions_from_transcript(_extract_transcript_path(payload))
+
+    conv_active = _match_owned_sessions(sessions.keys(), owned_names, owned_prefixes)
+    if not conv_active:
+        return {"decision": "stop"}
+
     leases = _active_leases()
     job_sessions = _active_detached_sessions()
-    unleased = [s for s in sessions.keys() if s not in leases and s not in job_sessions]
+    unleased = [s for s in conv_active if s not in leases and s not in job_sessions]
     if not unleased:
         return {"decision": "stop"}
 
@@ -348,9 +798,10 @@ def handle_stop(payload: dict) -> dict:
             return {
                 "decision": "continue",
                 "reason": (
-                    f"Colab Pilot CU Guardrail: Active Colab session(s) {unleased} are still allocated "
-                    f"(Active assignments: {active_cnt}, burn rate: {rate}) with no detached job or keep-warm lease. "
-                    "Stop them via `colab_stop_all` / `colab stop -s <name>`, or register a lease via `colab_keep_warm`."
+                    f"Colab Pilot CU Guardrail: Active Colab session(s) {unleased} allocated/used by this "
+                    f"conversation remain running (Active assignments: {active_cnt}, burn rate: {rate}) with no "
+                    "detached job or keep-warm lease. Stop only your session(s) via `colab_stop_all(session=...)` "
+                    "or register a lease via `colab_keep_warm`; do not stop sessions belonging to other workflows."
                 ),
             }
     except Exception:

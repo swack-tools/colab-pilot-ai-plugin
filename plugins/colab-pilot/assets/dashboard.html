@@ -12,27 +12,34 @@
     --fg0: var(--color-text-primary, #f8fafc);
     --fg1: var(--color-text-secondary, #cbd5e1);
     --fg2: var(--color-text-tertiary, #94a3b8);
+    --fg-inv: var(--color-text-inverse, #ffffff);
+    --bg-inv: var(--color-background-inverse, #0284c7);
     --bd: var(--color-border-primary, #334155);
+    --bd-inv: var(--color-border-inverse, #0284c7);
+    --bd-err: var(--color-border-danger, #ef4444);
+    --bg-err: var(--color-background-danger, rgba(239, 68, 68, 0.16));
     --ok: var(--color-text-success, #22c55e);
     --warn: var(--color-text-warning, #f59e0b);
     --err: var(--color-text-danger, #ef4444);
     --info: var(--color-text-info, #38bdf8);
+    --ring: var(--color-ring-primary, #38bdf8);
+    --ring-err: var(--color-ring-danger, #ef4444);
     font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
   }
   * { box-sizing: border-box; }
-  body { margin: 0; padding: 14px; background: var(--bg0); color: var(--fg0); font-size: 13px; }
-  .wrap { display: flex; flex-direction: column; gap: 14px; max-width: 960px; margin: 0 auto; }
-  .hdr { display: flex; justify-content: space-between; align-items: center; }
+  body { margin: 0; padding: 0; background: var(--bg0); color: var(--fg0); font-size: 13px; }
+  .wrap { display: flex; flex-direction: column; gap: 14px; max-width: 960px; margin: 0 auto; padding: 14px; max-height: var(--host-max-height, none); overflow-y: auto; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
   .hdr h1 { margin: 0; font-size: 17px; }
   .sub { color: var(--fg2); font-size: 12px; }
   .banner { padding: 8px 10px; border-radius: 8px; border: 1px solid var(--bd); background: var(--bg1); font-size: 12px; }
-  .banner-err { border-color: var(--err); color: var(--err); }
+  .banner-err { border-color: var(--bd-err); color: var(--err); background: var(--bg-err); }
   .kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(155px, 1fr)); gap: 10px; }
   .kpi { background: var(--bg1); border: 1px solid var(--bd); border-radius: 10px; padding: 10px 12px; }
   .kpi-label { color: var(--fg2); font-size: 11px; margin-bottom: 4px; }
   .kpi-val { font-size: 16px; font-weight: 600; }
   .meter { height: 7px; border-radius: 999px; background: var(--bg2); overflow: hidden; margin-top: 8px; }
-  .meter-fill { height: 100%; background: linear-gradient(90deg, #f9ab00, #38bdf8); }
+  .meter-fill { height: 100%; background: linear-gradient(90deg, var(--warn), var(--info)); }
   .sec { display: flex; flex-direction: column; gap: 8px; }
   .sec-hdr { display: flex; justify-content: space-between; align-items: center; }
   .sec-hdr h2 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--fg2); }
@@ -40,11 +47,16 @@
   .card-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
   .card-title { font-weight: 600; font-size: 14px; }
   .card-sub { color: var(--fg2); font-size: 12px; }
+  .muted { color: var(--fg2); font-weight: 400; font-size: 12px; }
   .btn-row { display: flex; flex-wrap: wrap; gap: 6px; }
   .btn { cursor: pointer; border: 1px solid var(--bd); background: var(--bg2); color: var(--fg0); border-radius: 6px; padding: 5px 10px; font-size: 12px; }
-  .btn:hover { opacity: 0.9; }
-  .btn-primary { background: #0284c7; border-color: #0284c7; color: #fff; }
-  .btn-danger { background: rgba(239,68,68,0.16); border-color: var(--err); color: var(--err); }
+  .btn:hover:not(:disabled) { opacity: 0.9; }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn:focus-visible { outline: 2px solid var(--ring); outline-offset: 2px; }
+  .btn-primary { background: var(--bg-inv); border-color: var(--bd-inv); color: var(--fg-inv); }
+  .btn-danger { background: var(--bg-err); border-color: var(--bd-err); color: var(--err); }
+  .btn-danger-confirm { background: var(--err); border-color: var(--bd-err); color: var(--fg-inv); font-weight: 600; }
+  .btn-danger-confirm:focus-visible { outline-color: var(--ring-err); }
   .btn-ghost { background: transparent; }
   .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--bd); }
   .pill-ok { color: var(--ok); border-color: var(--ok); }
@@ -70,166 +82,238 @@
 </head>
 <body>
 <div id="app"><div class="loading">Connecting to Colab Pilot...</div></div>
-<script>(()=>{var X=(t,s,i)=>()=>{if(i)throw i[0];try{return t&&(s=t(t=0)),s}catch(l){throw i=[l],l}};var Y=(t,s)=>()=>{try{return s||t((s={exports:{}}).exports,s),s.exports}catch(i){throw s=0,i}};function j(t){if(!t)return;let s=document.documentElement;s.setAttribute("data-theme",t),s.style.colorScheme=t}function F(t,s=document.documentElement){if(!(!t||typeof t!="object"))for(let[i,l]of Object.entries(t))l!==void 0&&s.style.setProperty(i,l)}var x,R=X(()=>{x=class{constructor(s,i={},l={autoResize:!0}){this._appInfo=s,this._appCapabilities=i,this.options=l,this._nextId=1,this._pending=new Map,this._initialized=!1,this._hostCapabilities=void 0,this._hostInfo=void 0,this._hostContext=void 0,this.ontoolinput=void 0,this.ontoolinputpartial=void 0,this.ontoolresult=void 0,this.ontoolcancelled=void 0,this.onhostcontextchanged=void 0,this.onteardown=void 0,this._onMessage=h=>{let n=h.data;if(!n||typeof n!="object"||n.jsonrpc!=="2.0")return;if(n.id!==void 0&&n.method===void 0){let p=this._pending.get(n.id);if(!p)return;this._pending.delete(n.id),n.error?p.reject(new Error(n.error.message||JSON.stringify(n.error))):p.resolve(n.result);return}if(n.id!==void 0&&n.method!==void 0){n.method==="ping"?this._post({jsonrpc:"2.0",id:n.id,result:{}}):n.method==="ui/resource-teardown"&&Promise.resolve(this.onteardown?this.onteardown(n.params||{}):{}).then(p=>this._post({jsonrpc:"2.0",id:n.id,result:p||{}})).catch(p=>this._post({jsonrpc:"2.0",id:n.id,error:{code:-32603,message:String(p?.message||p)}}));return}let d=n.params||{};n.method==="ui/notifications/tool-input"?this.ontoolinput?.(d):n.method==="ui/notifications/tool-input-partial"?this.ontoolinputpartial?.(d):n.method==="ui/notifications/tool-result"?this.ontoolresult?.(d):n.method==="ui/notifications/tool-cancelled"?this.ontoolcancelled?.(d):n.method==="ui/notifications/host-context-changed"&&(this._hostContext={...this._hostContext||{},...d},this.onhostcontextchanged?.(d))}}_post(s){window.parent.postMessage(s,"*")}request(s,i={}){let l=this._nextId++;return new Promise((h,n)=>{this._pending.set(l,{resolve:h,reject:n}),this._post({jsonrpc:"2.0",id:l,method:s,params:i})})}notification(s,i={}){this._post({jsonrpc:"2.0",method:s,params:i})}getHostCapabilities(){return this._hostCapabilities}getHostVersion(){return this._hostInfo}getHostContext(){return this._hostContext}async callServerTool({name:s,arguments:i={}}){return this.request("tools/call",{name:s,arguments:i})}async openLink({url:s}){return this.request("ui/open-link",{url:s})}sendSizeChanged({width:s,height:i}){this.notification("ui/notifications/size-changed",{width:s,height:i})}setupSizeChangedNotifications(){let s=!1,i=0,l=0,h=()=>{s||(s=!0,requestAnimationFrame(()=>{s=!1;let n=document.documentElement,d=n.style.height;n.style.height="max-content";let p=Math.ceil(n.getBoundingClientRect().height);n.style.height=d;let k=Math.ceil(window.innerWidth);(k!==i||p!==l)&&(i=k,l=p,this.sendSizeChanged({width:k,height:p}))}))};if(h(),typeof ResizeObserver<"u"){let n=new ResizeObserver(h);return n.observe(document.documentElement),n.observe(document.body),()=>n.disconnect()}return()=>{}}async connect(){window.addEventListener("message",this._onMessage);let s=await this.request("ui/initialize",{appCapabilities:this._appCapabilities,appInfo:this._appInfo,protocolVersion:"2026-01-26"});this._hostCapabilities=s?.hostCapabilities,this._hostInfo=s?.hostInfo,this._hostContext=s?.hostContext,this.notification("ui/notifications/initialized",{}),this._initialized=!0,this.options?.autoResize&&this.setupSizeChangedNotifications()}}});var et=Y(()=>{R();var v=new x({name:"Colab Pilot",version:"1.5.0"},{}),u=null,y="",B=!1,f={msg:"",isError:!1};function o(t){return String(t??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function C(t,s=!1){f={msg:t||"",isError:!!s};let i=document.getElementById("banner");if(i){if(!f.msg){i.style.display="none",i.textContent="";return}i.style.display="block",i.className=f.isError?"banner banner-err":"banner banner-info",i.textContent=f.msg}}async function m(t,s={},i=""){if(!(y&&t==="colab_dashboard"&&i==="Auto-refresh")){y=i||t,i!=="Auto-refresh"&&C(`Running ${y}...`);try{let l=await v.callServerTool({name:t,arguments:s});if(l?.isError){let h=(l.content||[]).map(n=>n.text||"").join(" ");C(h||`${t} failed`,!0);return}if(t==="colab_dashboard"&&l?.structuredContent)u=l.structuredContent,i!=="Auto-refresh"&&(f={msg:"",isError:!1}),_(u);else{let h="";if(t==="colab_wakeup_alarm"&&s?.action==="test_chirp"&&l?.structuredContent){let d=l.structuredContent;h=d.played_audio?`Played test chirp (${d.voice||"macOS voice"}).`:"Synthesized chirp (audio playback unavailable on host)."}else{let d=(l?.content||[]).map(p=>p.text||"").join(" ");h=d?d.slice(0,220):`${t} completed`}C(h);let n=await v.callServerTool({name:"colab_dashboard",arguments:{}});n?.structuredContent&&(u=n.structuredContent,_(u))}}catch(l){C(`Error: ${l?.message||l}`,!0)}finally{y=""}}}function _(t){let s=document.getElementById("app");if(!s)return;let i=!t,l=t?.usage||{},h=Number(l.balance??0),n=Number(l.rate_hourly??0),d=Number(l.active_assignments??0),p=Number(t?.ultra_monthly_cu??25e3),k=Number(t?.budget_fraction??.2),A=p*k,P=A>0?Math.min(100,Math.max(0,h/A*100)):100,w=Array.isArray(t?.sessions)?t.sessions:[],S=Array.isArray(t?.jobs)?t.jobs:[],M=Array.isArray(t?.transfers)?t.transfers:[],I=t?.keepalive||{},N=Array.isArray(t?.active_operations)?t.active_operations:[],E=t?.alarm||{},T=!!(v.getHostCapabilities()||{}).openLinks,L=n>0?"pill pill-warn":"pill pill-ok",z=i?"Syncing\u2026":n>0?`${n.toFixed(2)} CU/hr`:"0.00 CU/hr (Idle)",U=l.stale?' <span class="pill pill-muted">cached</span>':"",V=N.length?`
+<script>(()=>{var jt=(e,s,l)=>()=>{if(l)throw l[0];try{return e&&(s=e(e=0)),s}catch(n){throw l=[n],n}};var St=(e,s)=>()=>{try{return s||e((s={exports:{}}).exports,s),s.exports}catch(l){throw s=0,l}};function X(e){if(!e)return;let s=document.documentElement;s.setAttribute("data-theme",e),s.style.colorScheme=e}function Y(e,s=document.documentElement){if(!(!e||typeof e!="object"))for(let[l,n]of Object.entries(e))n!==void 0&&s.style.setProperty(l,n)}var R,tt=jt(()=>{R=class{constructor(s,l={},n={autoResize:!0}){this._appInfo=s,this._appCapabilities=l,this.options=n,this._nextId=1,this._pending=new Map,this._initialized=!1,this._cleanupResize=null,this._hostCapabilities=void 0,this._hostInfo=void 0,this._hostContext=void 0,this.ontoolinput=void 0,this.ontoolinputpartial=void 0,this.ontoolresult=void 0,this.ontoolcancelled=void 0,this.onhostcontextchanged=void 0,this.onteardown=void 0,this._onMessage=d=>{if(typeof window<"u"&&window.parent&&window.parent!==window&&d?.source!==window.parent)return;let i=d?.data;if(!i||typeof i!="object"||i.jsonrpc!=="2.0")return;if(i.id!==void 0&&i.method===void 0){let u=this._pending.get(i.id);if(!u)return;this._pending.delete(i.id),i.error?u.reject(new Error(i.error.message||JSON.stringify(i.error))):u.resolve(i.result);return}if(i.id!==void 0&&i.method!==void 0){i.method==="ping"?this._post({jsonrpc:"2.0",id:i.id,result:{}}):i.method==="ui/resource-teardown"?Promise.resolve(this.onteardown?this.onteardown(i.params||{}):{}).then(u=>{this._post({jsonrpc:"2.0",id:i.id,result:u||{}}),this._cleanupResize?.(),this._cleanupResize=null,this._rejectAllPending("View closed")}).catch(u=>{this._post({jsonrpc:"2.0",id:i.id,error:{code:-32603,message:String(u?.message||u)}}),this._cleanupResize?.(),this._cleanupResize=null,this._rejectAllPending("View closed")}):this._post({jsonrpc:"2.0",id:i.id,error:{code:-32601,message:`Method not found: ${i.method}`}});return}let c=i.params||{};if(i.method==="ui/notifications/tool-input")this.ontoolinput?.(c);else if(i.method==="ui/notifications/tool-input-partial")this.ontoolinputpartial?.(c);else if(i.method==="ui/notifications/tool-result")this.ontoolresult?.(c);else if(i.method==="ui/notifications/tool-cancelled")this.ontoolcancelled?.(c);else if(i.method==="ui/notifications/host-context-changed"){let u=this._hostContext||{},A=c.styles?{...u.styles||{},...c.styles,variables:{...u.styles?.variables||{},...c.styles?.variables||{}}}:u.styles,k=c.containerDimensions?{...u.containerDimensions||{},...c.containerDimensions}:u.containerDimensions;this._hostContext={...u,...c,...A?{styles:A}:{},...k?{containerDimensions:k}:{}},this.onhostcontextchanged?.(c)}}}_rejectAllPending(s){for(let[,l]of this._pending)l.reject(new Error(s));this._pending.clear()}_post(s){window.parent.postMessage(s,"*")}request(s,l={}){let n=this._nextId++;return new Promise((d,i)=>{this._pending.set(n,{resolve:d,reject:i}),this._post({jsonrpc:"2.0",id:n,method:s,params:l})})}notification(s,l={}){this._post({jsonrpc:"2.0",method:s,params:l})}getHostCapabilities(){return this._hostCapabilities}getHostVersion(){return this._hostInfo}getHostContext(){return this._hostContext}async callServerTool({name:s,arguments:l={}}){return this.request("tools/call",{name:s,arguments:l})}async openLink({url:s}){return this.request("ui/open-link",{url:s})}async sendMessage({role:s="user",content:l,_meta:n}){let d=n?{role:s,content:l,_meta:n}:{role:s,content:l};return this.request("ui/message",d)}async updateModelContext({content:s,structuredContent:l}){let n=l!==void 0?{content:s,structuredContent:l}:{content:s};return this.request("ui/update-model-context",n)}sendSizeChanged({width:s,height:l}){this.notification("ui/notifications/size-changed",{width:s,height:l})}setupSizeChangedNotifications(){let s=!1,l=0,n=0,d=()=>{s||(s=!0,requestAnimationFrame(()=>{s=!1;let i=document.documentElement,c=i.style.height;i.style.height="max-content";let u=Math.ceil(i.getBoundingClientRect().height);i.style.height=c;let A=Math.ceil(window.innerWidth);(A!==l||u!==n)&&(l=A,n=u,this.sendSizeChanged({width:A,height:u}))}))};if(d(),typeof ResizeObserver<"u"){let i=new ResizeObserver(d);return i.observe(document.documentElement),i.observe(document.body),()=>i.disconnect()}return()=>{}}async connect(){window.addEventListener("message",this._onMessage);let s=await this.request("ui/initialize",{appCapabilities:this._appCapabilities,appInfo:this._appInfo,protocolVersion:"2026-01-26"});this._hostCapabilities=s?.hostCapabilities,this._hostInfo=s?.hostInfo,this._hostContext=s?.hostContext,this.notification("ui/notifications/initialized",{}),this._initialized=!0,this.options?.autoResize&&(this._cleanupResize?.(),this._cleanupResize=this.setupSizeChangedNotifications())}disconnect(){this._cleanupResize?.(),this._cleanupResize=null,typeof window<"u"&&window.removeEventListener("message",this._onMessage),this._rejectAllPending("Disconnected")}}});var Pt=St(()=>{tt();var $=new R({name:"Colab Pilot",version:"1.5.1"},{}),p=null,j="",E=!1,O=0,C=0,M=!1,H=!1,S={msg:"",isError:!1},v=null;function a(e){return String(e??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;")}function _(e,s=!1){S={msg:e||"",isError:!!s};let l=document.getElementById("banner");if(l){if(!S.msg){l.style.display="none",l.textContent="";return}l.style.display="block",l.className=S.isError?"banner banner-err":"banner banner-info",l.textContent=S.msg}}function x(){v?.timerId&&window.clearTimeout(v.timerId),v=null}function D(e){x();let s=window.setTimeout(()=>{v=null,w(p)},4e3);v={key:e,timerId:s},w(p)}function et(e){e&&(e.theme&&X(e.theme),e.styles?.variables&&Y(e.styles.variables),e.containerDimensions?.maxHeight!=null?document.documentElement.style.setProperty("--host-max-height",`${Number(e.containerDimensions.maxHeight)}px`):"containerDimensions"in e&&document.documentElement.style.removeProperty("--host-max-height"))}function kt(e,s,l){let n=l?.structuredContent;if(n&&typeof n=="object"){if(e==="colab_wakeup_alarm"&&s?.action==="test_chirp")return n.played_audio?`Played test chirp (${n.voice||"macOS voice"}).`:"Synthesized chirp (audio playback unavailable on host).";if(e==="colab_wakeup_alarm")return`Wakeup alarm ${s?.action||"updated"}: ${n.running?"active":"idle"}.`;if(e==="colab_poll_job"){let c=[`${n.job_id||n.transfer_id||n.watch_id||n.shard_job_id||s?.job_id||"job"}: ${n.state||"updated"}`];return n.gpu_util&&c.push(`GPU ${n.gpu_util}`),n.vram_used&&c.push(`VRAM ${n.vram_used}`),n.percent!=null&&c.push(`${Number(n.percent).toFixed(1)}%`),c.join(" \xB7 ")}if(e==="colab_reset_vram"){let i=n.vram_before_gb!=null?`${n.vram_before_gb} GB`:"\u2014",c=n.vram_after_gb!=null?`${n.vram_after_gb} GB`:"\u2014";return`VRAM flushed on ${n.session||s?.session||"VM"}: ${i} \u2192 ${c}`}if(e==="colab_keep_warm")return n.leased?`Keep-warm lease set for ${n.session} (${n.minutes}m).`:`Keep-warm lease cleared for ${n.session}.`;if(e==="colab_stop_all"){let i=Array.isArray(n.stopped)&&n.stopped.length?n.stopped.join(", "):"none",c=n.usage?.rate_hourly!=null?`${Number(n.usage.rate_hourly).toFixed(2)} CU/hr`:"0.00 CU/hr";return`Stopped: ${i} \xB7 Usage: ${c}`}if(e==="colab_session_control")return n.action==="restart_kernel"?`Kernel restarted on ${n.session}.`:n.action==="adopt_orphan"?`Adopted orphan endpoint as ${n.session}.`:`Session control ${n.action||"completed"}.`;if(e==="colab_shard_run"){let i=Array.isArray(n.stopped)?n.stopped.join(", "):"";return i?`Stopped shard(s): ${i}`:`Shard ${n.shard_job_id||""}: ${n.state||n.action||"updated"}`}if(e==="colab_watch"){let i=Array.isArray(n.stopped)?n.stopped.join(", "):"";return i?`Stopped watchdog(s): ${i}`:`Watchdog ${n.watch_id||""}: ${n.state||n.action||"updated"}`}}let d=(l?.content||[]).map(i=>i.text||"").join(" ").trim();return d?d.startsWith("{")||d.startsWith("[")?`${e} completed.`:d.slice(0,220):`${e} completed`}async function y(e,s={},l=""){let n=e==="colab_dashboard"&&l==="Auto-refresh",d=$.getHostCapabilities()||{};if(n){if(E||j||v||C>=3||!M||!d.serverTools)return;E=!0,C+=1;let i=O;try{let c=await $.callServerTool({name:e,arguments:s});!c?.isError&&c?.structuredContent&&i===O&&!j&&!v&&(p=c.structuredContent,w(p))}catch{}finally{C=Math.max(0,C-1),E=!1}return}if(j||C>=3){_("Another dashboard operation is already in progress.",!0);return}if(!M||!d.serverTools){_("Server tools are unavailable on this host surface.",!0);return}O+=1,j=l||e,C+=1,_(`Running ${j}...`),w(p);try{let i=await $.callServerTool({name:e,arguments:s});if(i?.isError){let c=(i.content||[]).map(u=>u.text||"").join(" ");_(c||`${e} failed`,!0);return}if(e==="colab_dashboard"&&i?.structuredContent)p=i.structuredContent,S={msg:"",isError:!1};else if(_(kt(e,s,i)),C<4){let c=await $.callServerTool({name:"colab_dashboard",arguments:{force_refresh:!0}});!c?.isError&&c?.structuredContent&&(p=c.structuredContent)}}catch(i){_(`Error: ${i?.message||i}`,!0)}finally{C=Math.max(0,C-1),j="",w(p)}}async function xt(e){try{await $.openLink({url:e})}catch(s){_(`Failed to open link: ${s?.message||s}`,!0)}}async function Mt(){if(!p)return;let e=p.usage||{},s=Array.isArray(p.sessions)?p.sessions:[],l=Array.isArray(p.jobs)?p.jobs:[],n=[`Colab Pilot snapshot: balance=${Number(e.balance??0).toFixed(2)} CU, rate=${Number(e.rate_hourly??0).toFixed(2)}/hr, active_assignments=${Number(e.active_assignments??0)}`,`Sessions (${s.length}): ${s.map(d=>`${d.name} [${d.accelerator}, ${d.status}]`).join(", ")||"none"}`,`Recent jobs (${l.length}): ${l.slice(0,5).map(d=>`${d.job_id}:${d.state}`).join(", ")||"none"}`];try{await $.updateModelContext({content:[{type:"text",text:n.join(`
+`)}],structuredContent:p}),_("Attached Colab Pilot snapshot to your next message.")}catch(d){_(`Failed to attach context: ${d?.message||d}`,!0)}}async function Nt(e,s){let n=(Array.isArray(p?.jobs)?p.jobs:[]).find(c=>String(c.job_id)===String(e)),d=n?.tail_line?`
+Last log line: ${n.tail_line}`:"",i=`Please inspect failed Colab job \`${e}\` on session \`${s}\` using \`colab_poll_job\` or \`colab_fs\` and diagnose the root cause.${d}`;try{await $.sendMessage({role:"user",content:[{type:"text",text:i}]}),_(`Sent debug request for ${e} to the conversation.`)}catch(c){_(`Failed to send message: ${c?.message||c}`,!0)}}function w(e){let s=document.getElementById("app");if(!s)return;let l=s.querySelector(".wrap")?.scrollTop??0,n={};s.querySelectorAll(".log-line[data-job-log]").forEach(t=>{n[t.getAttribute("data-job-log")]=t.scrollLeft});let d=document.activeElement,i=d&&s.contains(d)&&d.getAttribute("data-action")?{act:d.getAttribute("data-action")||"",sess:d.getAttribute("data-session")||"",job:d.getAttribute("data-job")||""}:null,c=!e,u=e?.usage||{},A=Number(u.balance??0),k=Number(u.rate_hourly??0),st=Number(u.active_assignments??0),nt=Number(e?.ultra_monthly_cu??25e3),it=Number(e?.budget_fraction??.2),T=nt*it,ot=T>0?Math.min(100,Math.max(0,A/T*100)):100,N=Array.isArray(e?.sessions)?e.sessions:[],B=Array.isArray(e?.jobs)?e.jobs:[],z=Array.isArray(e?.transfers)?e.transfers:[],I=Array.isArray(e?.allocations)?e.allocations:[],U=Array.isArray(e?.shards)?e.shards:[],L=Array.isArray(e?.watches)?e.watches:[],K=e?.keepalive||{},q=Array.isArray(e?.active_operations)?e.active_operations:[],G=e?.alarm||{},F=$.getHostCapabilities()||{},at=M&&!!F.serverTools,rt=!!F.openLinks,lt=!!F.message,ct=!!F.updateModelContext,f=!at||!!j?" disabled":"",dt=k>0?"pill pill-warn":"pill pill-ok",pt=c?"Syncing\u2026":k>0?`${k.toFixed(2)} CU/hr`:"0.00 CU/hr (Idle)",ut=u.stale?' <span class="pill pill-muted">cached</span>':"",ht=q.length?`
       <section class="sec">
         <div class="sec-hdr">
-          <h2>In-Flight MCP Operations (${N.length})</h2>
+          <h2>In-Flight MCP Operations (${q.length})</h2>
         </div>
-        ${N.map(e=>`
+        ${q.map(t=>`
           <div class="card">
             <div class="card-head">
               <div>
-                <div class="card-title">${o(e.tool)}${e.session?` <span class="muted">on ${o(e.session)}</span>`:""}</div>
-                <div class="card-sub">Running for ${o(e.elapsed_sec)}s</div>
+                <div class="card-title">${a(t.tool)}${t.session?` <span class="muted">on ${a(t.session)}</span>`:""}</div>
+                <div class="card-sub">Running for ${a(t.elapsed_sec)}s</div>
               </div>
               <span class="pill pill-info">running</span>
             </div>
           </div>
         `).join("")}
       </section>
-    `:"",D=w.length?w.map(e=>{let r=e.lease_expires_in_min?`<span class="pill pill-info">Warm ${Math.round(e.lease_expires_in_min)}m</span>`:`<span class="pill pill-muted">${e.untracked?"Untracked":"No Lease"}</span>`,a=e.telemetry||null,$=a?.kernel_state?`<span class="pill ${a.kernel_state==="busy"?"pill-warn":"pill-ok"}">Kernel ${o(a.kernel_state)}</span>`:"",b=c=>c>=90?"fill-err":c>=75?"fill-warn":"fill-info",g=[];if(a&&a.gpu_util_pct!=null){let c=Math.min(100,Math.max(0,Number(a.gpu_util_pct)));g.push(`
-              <div class="res-item">
-                <div class="res-top"><span class="res-lbl">GPU</span><span>${c.toFixed(0)}%</span></div>
-                <div class="meter-sm"><div class="${b(c)}" style="width:${c.toFixed(1)}%"></div></div>
-              </div>
-            `)}if(a&&a.vram_total_gb>0){let c=Math.min(100,Math.max(0,Number(a.vram_pct??0)));g.push(`
-              <div class="res-item">
-                <div class="res-top"><span class="res-lbl">VRAM</span><span>${Number(a.vram_used_gb??0).toFixed(1)} / ${Number(a.vram_total_gb).toFixed(0)} GiB</span></div>
-                <div class="meter-sm"><div class="${b(c)}" style="width:${c.toFixed(1)}%"></div></div>
-              </div>
-            `)}if(a&&a.ram_total_gb>0){let c=Math.min(100,Math.max(0,Number(a.ram_pct??0)));g.push(`
-              <div class="res-item">
-                <div class="res-top"><span class="res-lbl">RAM</span><span>${Number(a.ram_used_gb??0).toFixed(1)} / ${Number(a.ram_total_gb).toFixed(0)} GiB</span></div>
-                <div class="meter-sm"><div class="${b(c)}" style="width:${c.toFixed(1)}%"></div></div>
-              </div>
-            `)}if(a&&a.cpu_pct!=null){let c=Math.min(100,Math.max(0,Number(a.cpu_pct))),Z=a.cpu_count?`CPU (${a.cpu_count}c)`:"CPU",Q=a.load_1m!=null?` \xB7 L${Number(a.load_1m).toFixed(2)}`:"";g.push(`
-              <div class="res-item">
-                <div class="res-top"><span class="res-lbl">${o(Z)}</span><span>${c.toFixed(1)}%${o(Q)}</span></div>
-                <div class="meter-sm"><div class="${b(c)}" style="width:${c.toFixed(1)}%"></div></div>
-              </div>
-            `)}if(a&&a.disk_total_gb>0){let c=Math.min(100,Math.max(0,Number(a.disk_pct??0)));g.push(`
-              <div class="res-item">
-                <div class="res-top"><span class="res-lbl">Disk</span><span>${Number(a.disk_used_gb??0).toFixed(1)} / ${Number(a.disk_total_gb).toFixed(0)} GiB</span></div>
-                <div class="meter-sm"><div class="${b(c)}" style="width:${c.toFixed(1)}%"></div></div>
-              </div>
-            `)}let W=g.length?`<div class="res-grid">${g.join("")}</div>`:"",G=`${e.accelerator||"CPU"} \xB7 ${e.machine_shape||"STANDARD"}`,K=T&&e.web_url?`<button class="btn btn-ghost" data-action="open-url" data-url="${o(e.web_url)}">Open Web UI</button>`:"",J=e.untracked?"":`
-                <button class="btn" data-action="reset-vram" data-session="${o(e.name)}">Flush Zombie VRAM</button>
-                <button class="btn" data-action="keep-warm" data-session="${o(e.name)}">Keep Warm 30m</button>
-              `;return`
-            <div class="card session-card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">${o(e.display_name||e.name)}</div>
-                  <div class="card-sub">${o(G)} \xB7 ${o(e.status||"unknown")}</div>
-                </div>
-                <div class="badges">
-                  ${$}
-                  ${r}
-                </div>
-              </div>
-              ${W}
-              <div class="btn-row">
-                ${J}
-                ${K}
-                <button class="btn btn-danger" data-action="stop-one" data-session="${o(e.name)}">Stop VM</button>
-              </div>
-            </div>
-          `}).join(""):`<div class="empty">${i?"Loading active Colab sessions...":"No active Colab VMs allocated (0.00 CU/hr)."}</div>`,O=S.length?S.map(e=>{let r=String(e.state||"unknown"),a=r==="completed"?"pill-ok":r==="failed"||r==="vm_unreachable"?"pill-err":"pill-warn";return`
-            <div class="card job-card">
-              <div class="card-head">
-                <div>
-                  <div class="card-title">${o(e.job_id)} <span class="muted">on ${o(e.session)}</span></div>
-                  <div class="card-sub">${o(e.script_name||"")} \xB7 GPU ${o(e.gpu_util??"\u2014")} \xB7 VRAM ${o(e.vram_used??"\u2014")} \xB7 CPU ${e.cpu_pct!=null?`${Number(e.cpu_pct).toFixed(1)}%`:"\u2014"}</div>
-                </div>
-                <span class="pill ${a}">${o(r)}</span>
-              </div>
-              ${e.tail_line?`<pre class="log-line">${o(e.tail_line)}</pre>`:""}
-              <div class="btn-row">
-                <button class="btn" data-action="poll-job" data-session="${o(e.session)}" data-job="${o(e.job_id)}">Poll Status</button>
-              </div>
-            </div>
-          `}).join(""):'<div class="empty">No detached jobs tracked yet.</div>',H=M.length?`
+    `:"",bt=I.length?`
       <section class="sec">
         <div class="sec-hdr">
-          <h2>Background Transfers (${M.length})</h2>
+          <h2>GPU/TPU Allocations (${I.length})</h2>
         </div>
-        ${M.map(e=>{let r=String(e.state||"unknown"),a=e.percent!=null?`${Number(e.percent).toFixed(1)}%`:"\u2014",$=r==="completed"?"pill-ok":r==="failed"?"pill-err":"pill-info";return`
+        ${I.map(t=>{let r=String(t.state||"unknown"),o=r==="completed"?"pill-ok":r==="failed"?"pill-err":"pill-info",b=t.assigned_tier||(Array.isArray(t.tiers)?t.tiers.join(" -> "):"");return`
               <div class="card">
                 <div class="card-head">
                   <div>
-                    <div class="card-title">${o(e.transfer_id||e.job_id)} <span class="muted">${o(e.phase||"")}</span></div>
-                    <div class="card-sub">${o(e.drive_target||"")} \xB7 ${a}</div>
+                    <div class="card-title">${a(t.job_id)} <span class="muted">for ${a(t.session)}</span></div>
+                    <div class="card-sub">${a(b)}</div>
                   </div>
-                  <span class="pill ${$}">${o(r)}</span>
+                  <span class="pill ${o}">${a(r)}</span>
                 </div>
                 <div class="btn-row">
-                  <button class="btn" data-action="poll-job" data-session="${o(e.session||"")}" data-job="${o(e.transfer_id||e.job_id)}">Poll Transfer</button>
+                  <button class="btn"${f} data-action="poll-job" data-session="${a(t.session||"")}" data-job="${a(t.job_id)}">Poll Allocation</button>
                 </div>
               </div>
             `}).join("")}
       </section>
-    `:"",q=I.running?`<span class="pill pill-info">Keepalive PID ${o(I.pid)}</span>`:'<span class="pill pill-muted">Keepalive Idle</span>';s.innerHTML=`
+    `:"",mt=U.length?`
+      <section class="sec">
+        <div class="sec-hdr">
+          <h2>Parallel Shards (${U.length})</h2>
+        </div>
+        ${U.map(t=>{let r=t.shard_job_id||t.job_id,o=String(t.state||"unknown"),b=o==="completed"||o==="finished"?"pill-ok":o==="failed"||o==="stopped"?"pill-err":"pill-info",g=v?.key===`stop-shard:${r}`;return`
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">${a(r)} <span class="muted">${a(t.workers??"?")} workers \xB7 ${a(t.gpu||"NONE")}</span></div>
+                    <div class="card-sub">${a(t.prefix||"colab-shard")}${t.merge_tar?` \u2192 ${a(t.merge_tar)}`:""}</div>
+                  </div>
+                  <span class="pill ${b}">${a(o)}</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn"${f} data-action="poll-job" data-session="" data-job="${a(r)}">Poll Shard</button>
+                  ${o==="running"?`<button class="btn ${g?"btn-danger-confirm":"btn-danger"}"${f} data-action="stop-shard" data-job="${a(r)}">${g?"Confirm Stop?":"Stop Shard"}</button>`:""}
+                </div>
+              </div>
+            `}).join("")}
+      </section>
+    `:"",vt=L.length?`
+      <section class="sec">
+        <div class="sec-hdr">
+          <h2>Watchdogs (${L.length})</h2>
+        </div>
+        ${L.map(t=>{let r=t.watch_id||t.job_id,o=String(t.state||"unknown"),b=o==="finished"?"pill-ok":o==="stopped"?"pill-muted":"pill-info",g=t.target_job_id||t.drive_watch_path||t.log_path||"",h=v?.key===`stop-watch:${r}`;return`
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">${a(r)}${t.session?` <span class="muted">on ${a(t.session)}</span>`:""}</div>
+                    <div class="card-sub">${a(g)}</div>
+                  </div>
+                  <span class="pill ${b}">${a(o)}</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn"${f} data-action="poll-job" data-session="" data-job="${a(r)}">Poll Watchdog</button>
+                  ${o==="running"?`<button class="btn ${h?"btn-danger-confirm":"btn-danger"}"${f} data-action="stop-watch" data-job="${a(r)}">${h?"Confirm Stop?":"Stop Watchdog"}</button>`:""}
+                </div>
+              </div>
+            `}).join("")}
+      </section>
+    `:"",ft=N.length?N.map(t=>{let r=t.lease_expires_in_min?`<span class="pill pill-info">Warm ${Math.round(t.lease_expires_in_min)}m</span>`:`<span class="pill pill-muted">${t.untracked?"Untracked":"No Lease"}</span>`,o=t.telemetry||null,b=o?.kernel_state?`<span class="pill ${o.kernel_state==="busy"?"pill-warn":"pill-ok"}">Kernel ${a(o.kernel_state)}</span>`:"",g=m=>m>=90?"fill-err":m>=75?"fill-warn":"fill-info",h=[];if(o&&o.gpu_util_pct!=null){let m=Math.min(100,Math.max(0,Number(o.gpu_util_pct)));h.push(`
+              <div class="res-item">
+                <div class="res-top"><span class="res-lbl">GPU</span><span>${m.toFixed(0)}%</span></div>
+                <div class="meter-sm"><div class="${g(m)}" style="width:${m.toFixed(1)}%"></div></div>
+              </div>
+            `)}if(o&&o.vram_total_gb>0){let m=Math.min(100,Math.max(0,Number(o.vram_pct??0)));h.push(`
+              <div class="res-item">
+                <div class="res-top"><span class="res-lbl">VRAM</span><span>${Number(o.vram_used_gb??0).toFixed(1)} / ${Number(o.vram_total_gb).toFixed(0)} GiB</span></div>
+                <div class="meter-sm"><div class="${g(m)}" style="width:${m.toFixed(1)}%"></div></div>
+              </div>
+            `)}if(o&&o.ram_total_gb>0){let m=Math.min(100,Math.max(0,Number(o.ram_pct??0)));h.push(`
+              <div class="res-item">
+                <div class="res-top"><span class="res-lbl">RAM</span><span>${Number(o.ram_used_gb??0).toFixed(1)} / ${Number(o.ram_total_gb).toFixed(0)} GiB</span></div>
+                <div class="meter-sm"><div class="${g(m)}" style="width:${m.toFixed(1)}%"></div></div>
+              </div>
+            `)}if(o&&o.cpu_pct!=null){let m=Math.min(100,Math.max(0,Number(o.cpu_pct))),At=o.cpu_count?`CPU (${o.cpu_count}c)`:"CPU",Ct=o.load_1m!=null?` \xB7 L${Number(o.load_1m).toFixed(2)}`:"";h.push(`
+              <div class="res-item">
+                <div class="res-top"><span class="res-lbl">${a(At)}</span><span>${m.toFixed(1)}%${a(Ct)}</span></div>
+                <div class="meter-sm"><div class="${g(m)}" style="width:${m.toFixed(1)}%"></div></div>
+              </div>
+            `)}if(o&&o.disk_total_gb>0){let m=Math.min(100,Math.max(0,Number(o.disk_pct??0)));h.push(`
+              <div class="res-item">
+                <div class="res-top"><span class="res-lbl">Disk</span><span>${Number(o.disk_used_gb??0).toFixed(1)} / ${Number(o.disk_total_gb).toFixed(0)} GiB</span></div>
+                <div class="meter-sm"><div class="${g(m)}" style="width:${m.toFixed(1)}%"></div></div>
+              </div>
+            `)}let V=h.length?`<div class="res-grid">${h.join("")}</div>`:"",W=`${t.accelerator||"CPU"} \xB7 ${t.machine_shape||"STANDARD"}`,P=rt&&t.web_url?`<button class="btn btn-ghost" data-action="open-url" data-url="${a(t.web_url)}">Open Web UI</button>`:"",wt=t.untracked?t.endpoint?`<button class="btn"${f} data-action="adopt-orphan" data-session="${a(t.name)}" data-endpoint="${a(t.endpoint)}" data-accel="${a(t.accelerator||"NONE")}" data-shape="${a(t.machine_shape||"STANDARD")}">Adopt Orphan</button>`:"":`
+                <button class="btn"${f} data-action="reset-vram" data-session="${a(t.name)}">Flush Zombie VRAM</button>
+                <button class="btn"${f} data-action="restart-kernel" data-session="${a(t.name)}">Restart Kernel</button>
+                <button class="btn"${f} data-action="keep-warm" data-session="${a(t.name)}">Keep Warm 30m</button>
+              `,Q=v?.key===`stop-one:${t.name}`;return`
+            <div class="card session-card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">${a(t.display_name||t.name)}</div>
+                  <div class="card-sub">${a(W)} \xB7 ${a(t.status||"unknown")}</div>
+                </div>
+                <div class="badges">
+                  ${b}
+                  ${r}
+                </div>
+              </div>
+              ${V}
+              <div class="btn-row">
+                ${wt}
+                ${P}
+                <button class="btn ${Q?"btn-danger-confirm":"btn-danger"}"${f} data-action="stop-one" data-session="${a(t.name)}">${Q?"Confirm Stop?":"Stop VM"}</button>
+              </div>
+            </div>
+          `}).join(""):`<div class="empty">${c?"Loading active Colab sessions...":"No active Colab VMs allocated (0.00 CU/hr)."}</div>`,gt=B.length?B.map(t=>{let r=String(t.state||"unknown"),o=r==="completed"?"pill-ok":r==="failed"||r==="vm_unreachable"?"pill-err":"pill-warn",b=lt&&(r==="failed"||r==="vm_unreachable")?`<button class="btn btn-ghost" data-action="debug-job" data-session="${a(t.session)}" data-job="${a(t.job_id)}">Ask Agent to Debug</button>`:"";return`
+            <div class="card job-card">
+              <div class="card-head">
+                <div>
+                  <div class="card-title">${a(t.job_id)} <span class="muted">on ${a(t.session)}</span></div>
+                  <div class="card-sub">${a(t.script_name||"")} \xB7 GPU ${a(t.gpu_util??"\u2014")} \xB7 VRAM ${a(t.vram_used??"\u2014")} \xB7 CPU ${t.cpu_pct!=null?`${Number(t.cpu_pct).toFixed(1)}%`:"\u2014"}</div>
+                </div>
+                <span class="pill ${o}">${a(r)}</span>
+              </div>
+              ${t.tail_line?`<pre class="log-line" data-job-log="${a(t.job_id)}">${a(t.tail_line)}</pre>`:""}
+              <div class="btn-row">
+                <button class="btn"${f} data-action="poll-job" data-session="${a(t.session)}" data-job="${a(t.job_id)}">Poll Status</button>
+                ${b}
+              </div>
+            </div>
+          `}).join(""):'<div class="empty">No detached jobs tracked yet.</div>',$t=z.length?`
+      <section class="sec">
+        <div class="sec-hdr">
+          <h2>Background Transfers (${z.length})</h2>
+        </div>
+        ${z.map(t=>{let r=String(t.state||"unknown"),o=t.percent!=null?`${Number(t.percent).toFixed(1)}%`:"\u2014",b=r==="completed"?"pill-ok":r==="failed"?"pill-err":"pill-info",g=t.drive_target||t.drive_dest||t.drive_source||t.remote_path||t.local_path||"";return`
+              <div class="card">
+                <div class="card-head">
+                  <div>
+                    <div class="card-title">${a(t.transfer_id||t.job_id)} <span class="muted">${a(t.phase||t.direction||"")}</span></div>
+                    <div class="card-sub">${a(g)}${g?" \xB7 ":""}${o}</div>
+                  </div>
+                  <span class="pill ${b}">${a(r)}</span>
+                </div>
+                <div class="btn-row">
+                  <button class="btn"${f} data-action="poll-job" data-session="${a(t.session||"")}" data-job="${a(t.transfer_id||t.job_id)}">Poll Transfer</button>
+                </div>
+              </div>
+            `}).join("")}
+      </section>
+    `:"",_t=K.running?`<span class="pill pill-info">Keepalive PID ${a(K.pid)}</span>`:'<span class="pill pill-muted">Keepalive Idle</span>',J=v?.key==="stop-all",yt=ct&&p?'<button class="btn btn-ghost" data-action="attach-snapshot">Attach Snapshot</button>':"";s.innerHTML=`
     <div class="wrap">
       <header class="hdr">
         <div>
           <h1>Colab Pilot</h1>
           <div class="sub">Zero-Waste Compute &amp; Detached Job Control</div>
         </div>
-        <button class="btn btn-primary" data-action="refresh">Refresh</button>
+        <div class="btn-row">
+          ${yt}
+          <button class="btn btn-primary"${f} data-action="refresh">Refresh</button>
+        </div>
       </header>
 
-      <div id="banner" class="banner ${f.isError?"banner-err":"banner-info"}" style="display:${f.msg||i?"block":"none"}">${o(f.msg||(i?"Syncing live Colab telemetry...":""))}</div>
+      <div id="banner" class="banner ${S.isError?"banner-err":"banner-info"}" style="display:${S.msg||c?"block":"none"}">${a(S.msg||(c?"Syncing live Colab telemetry...":""))}</div>
 
       <section class="kpi-grid">
         <div class="kpi">
           <div class="kpi-label">CU Balance</div>
-          <div class="kpi-val">${i?"\u2014":`${h.toLocaleString(void 0,{minimumFractionDigits:2,maximumFractionDigits:2})} CU`}${U}</div>
+          <div class="kpi-val">${c?"\u2014":`${A.toLocaleString(void 0,{minimumFractionDigits:2,maximumFractionDigits:2})} CU`}${ut}</div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Live Burn Rate</div>
-          <div class="kpi-val"><span class="${i?"pill pill-muted":L}">${o(z)}</span></div>
+          <div class="kpi-val"><span class="${c?"pill pill-muted":dt}">${a(pt)}</span></div>
         </div>
         <div class="kpi">
           <div class="kpi-label">Active Assignments</div>
-          <div class="kpi-val">${i?"\u2014":d}</div>
+          <div class="kpi-val">${c?"\u2014":st}</div>
         </div>
         <div class="kpi">
-          <div class="kpi-label">1/5th Monthly Cap (${Math.round(A).toLocaleString()} CU)</div>
-          <div class="meter"><div class="meter-fill" style="width:${i?0:P.toFixed(1)}%"></div></div>
+          <div class="kpi-label">One-Fifth Monthly Cap (${Math.round(T).toLocaleString()} CU)</div>
+          <div class="meter"><div class="meter-fill" style="width:${c?0:ot.toFixed(1)}%"></div></div>
         </div>
       </section>
 
-      ${V}
-      ${H}
+      ${ht}
+      ${bt}
+      ${mt}
+      ${vt}
+      ${$t}
 
       <section class="sec">
         <div class="sec-hdr">
-          <h2>Active Sessions (${w.length})</h2>
-          ${w.length?'<button class="btn btn-danger" data-action="stop-all">Stop All VMs</button>':""}
+          <h2>Active Sessions (${N.length})</h2>
+          ${N.length?`<button class="btn ${J?"btn-danger-confirm":"btn-danger"}"${f} data-action="stop-all">${J?"Confirm Stop All?":"Stop All VMs"}</button>`:""}
         </div>
-        ${D}
+        ${ft}
       </section>
 
       <section class="sec">
         <div class="sec-hdr">
-          <h2>Detached Jobs (${S.length})</h2>
+          <h2>Detached Jobs (${B.length})</h2>
         </div>
-        ${O}
+        ${gt}
       </section>
 
       <section class="sec alarm-bar">
         <div>
           <strong>Wakeup Alarm:</strong>
-          <span class="pill ${E.running?"pill-warn":"pill-muted"}">${E.running?"ACTIVE":"Idle"}</span>
-          ${q}
+          <span class="pill ${G.running?"pill-warn":"pill-muted"}">${G.running?"ACTIVE":"Idle"}</span>
+          ${_t}
         </div>
         <div class="btn-row">
-          <button class="btn" data-action="alarm-test">Test Chirp</button>
-          <button class="btn btn-danger" data-action="alarm-stop">Silence Alarm</button>
+          <button class="btn"${f} data-action="alarm-test">Test Chirp</button>
+          <button class="btn btn-danger"${f} data-action="alarm-stop">Silence Alarm</button>
         </div>
       </section>
     </div>
-  `,s.querySelectorAll("button[data-action]").forEach(e=>{e.addEventListener("click",()=>{let r=e.getAttribute("data-action"),a=e.getAttribute("data-session")||"",$=e.getAttribute("data-job")||"",b=e.getAttribute("data-url")||"";r==="refresh"?m("colab_dashboard",{},"Refresh"):r==="stop-all"?m("colab_stop_all",{},"Stop All VMs"):r==="stop-one"?m("colab_stop_all",{session:a},`Stop ${a}`):r==="reset-vram"?m("colab_reset_vram",{session:a},`Flush VRAM (${a})`):r==="keep-warm"?m("colab_keep_warm",{session:a,minutes:30,reason:"Dashboard lease"},`Keep Warm ${a}`):r==="poll-job"?m("colab_poll_job",{session:a,job_id:$},`Poll ${$}`):r==="alarm-test"?m("colab_wakeup_alarm",{action:"test_chirp"},"Test Chirp"):r==="alarm-stop"?m("colab_wakeup_alarm",{action:"stop"},"Silence Alarm"):r==="open-url"&&b&&v.openLink({url:b})})})}v.ontoolinput=()=>{_(u)};v.ontoolresult=t=>{if(B=!0,t?.isError){let s=(t.content||[]).map(i=>i.text||"").join(" ");_(u),C(s||"Dashboard telemetry query returned an error.",!0);return}t?.structuredContent&&(u=t.structuredContent,_(u),C(""))};v.onhostcontextchanged=t=>{t?.theme&&j(t.theme),t?.styles?.variables&&F(t.styles.variables)};async function tt(){_(u),await v.connect();let t=v.getHostContext();t?.theme&&j(t.theme),t?.styles?.variables&&F(t.styles.variables),_(u),window.setTimeout(()=>{!B&&!u&&!y&&m("colab_dashboard",{},"Sync")},1500),window.setInterval(()=>{if(document.visibilityState!=="visible"||y||!u)return;((u.active_operations||[]).length>0||Number(u.usage?.active_assignments||0)>0||(u.jobs||[]).some(i=>i.state==="running")||(u.transfers||[]).some(i=>i.state==="running"))&&m("colab_dashboard",{},"Auto-refresh")},12e3)}tt()});et();})();
+  `,s.querySelectorAll("button[data-action]").forEach(t=>{t.addEventListener("click",()=>{let r=t.getAttribute("data-action"),o=t.getAttribute("data-session")||"",b=t.getAttribute("data-job")||"",g=t.getAttribute("data-url")||"";if(!["stop-all","stop-one","stop-shard","stop-watch"].includes(r||"")&&v&&(x(),["attach-snapshot","debug-job","open-url"].includes(r||"")&&w(p)),r==="refresh")y("colab_dashboard",{force_refresh:!0},"Refresh");else if(r==="attach-snapshot")Mt();else if(r==="debug-job")Nt(b,o);else if(r==="stop-all")v?.key==="stop-all"?(x(),y("colab_stop_all",{},"Stop All VMs")):D("stop-all");else if(r==="stop-one"){let h=`stop-one:${o}`;v?.key===h?(x(),y("colab_stop_all",{session:o},`Stop ${o}`)):D(h)}else if(r==="stop-shard"){let h=`stop-shard:${b}`;v?.key===h?(x(),y("colab_shard_run",{action:"stop",shard_job_id:b},`Stop ${b}`)):D(h)}else if(r==="stop-watch"){let h=`stop-watch:${b}`;v?.key===h?(x(),y("colab_watch",{action:"stop",watch_id:b},`Stop ${b}`)):D(h)}else if(r==="reset-vram")y("colab_reset_vram",{session:o},`Flush VRAM (${o})`);else if(r==="restart-kernel")y("colab_session_control",{action:"restart_kernel",session:o},`Restart Kernel (${o})`);else if(r==="adopt-orphan"){let h=t.getAttribute("data-endpoint")||"",V=t.getAttribute("data-accel")||"NONE",W=t.getAttribute("data-shape")||"STANDARD",P=h.slice(-6).replace(/[^a-zA-Z0-9_-]/g,"")||"vm";y("colab_session_control",{action:"adopt_orphan",session:`adopted-${P}`,endpoint:h,accelerator:V,machine_shape:W},`Adopt ${P}`)}else r==="keep-warm"?y("colab_keep_warm",{session:o,minutes:30,reason:"Dashboard lease"},`Keep Warm ${o}`):r==="poll-job"?y("colab_poll_job",{...o?{session:o}:{},job_id:b},`Poll ${b}`):r==="alarm-test"?y("colab_wakeup_alarm",{action:"test_chirp"},"Test Chirp"):r==="alarm-stop"?y("colab_wakeup_alarm",{action:"stop"},"Silence Alarm"):r==="open-url"&&g&&xt(g)})});let Z=s.querySelector(".wrap");if(Z&&l>0&&(Z.scrollTop=l),s.querySelectorAll(".log-line[data-job-log]").forEach(t=>{let r=t.getAttribute("data-job-log");r&&n[r]&&(t.scrollLeft=n[r])}),i){let t=Array.from(s.querySelectorAll("button[data-action]")).find(r=>(r.getAttribute("data-action")||"")===i.act&&(r.getAttribute("data-session")||"")===i.sess&&(r.getAttribute("data-job")||"")===i.job);t&&!t.disabled&&t.focus({preventScroll:!0})}}$.ontoolinput=()=>{w(p)};$.ontoolresult=e=>{if(H=!0,e?.isError){let s=(e.content||[]).map(l=>l.text||"").join(" ");w(p),_(s||"Dashboard telemetry query returned an error.",!0);return}e?.structuredContent&&(p=e.structuredContent,w(p),_(""))};$.ontoolcancelled=e=>{H=!0;let s=e?.reason?`Tool call cancelled: ${e.reason}`:"Dashboard query was cancelled.";_(s,!0),w(p)};$.onhostcontextchanged=e=>{et(e)};async function Ft(){w(p);try{await $.connect(),M=!0,et($.getHostContext())}catch(e){M=!1,_(`Failed to connect to MCP host: ${e?.message||e}`,!0),w(p);return}w(p),window.setTimeout(()=>{!H&&!p&&!j&&$.getHostCapabilities()?.serverTools&&y("colab_dashboard",{force_refresh:!0},"Sync")},1500),window.setInterval(()=>{if(document.visibilityState!=="visible"||j||E||v||!p||!$.getHostCapabilities()?.serverTools)return;((p.active_operations||[]).length>0||Number(p.usage?.active_assignments||0)>0||(p.jobs||[]).some(s=>s.state==="running")||(p.transfers||[]).some(s=>s.state==="running")||(p.allocations||[]).some(s=>s.state==="allocating")||(p.shards||[]).some(s=>s.state==="running")||(p.watches||[]).some(s=>s.state==="running"))&&y("colab_dashboard",{},"Auto-refresh")},12e3)}Ft()});Pt();})();
 </script>
 </body>
 </html>

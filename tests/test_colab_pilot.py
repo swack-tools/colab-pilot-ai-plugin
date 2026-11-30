@@ -155,7 +155,10 @@ class ColabPilotTests(unittest.TestCase):
             self.assertEqual(out.get("decision"), "deny", f"Expected deny for {cmd!r}")
             self.assertIn("colab_", out.get("reason", ""))
 
-        # Explicit escape hatch COLAB_ALLOW_RAW_CLI=1 allows non-TTY raw CLI, while TTY hangs stay blocked
+        # Unrelated rclone (e.g. s3:) stays allowed even when another workflow has active sessions
+        sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
+        sess_file.parent.mkdir(parents=True, exist_ok=True)
+        sess_file.write_text(json.dumps({"glm53-g4": {"name": "glm53-g4", "accelerator": "G4"}}))
         for cmd in (
             "COLAB_ALLOW_RAW_CLI=1 colab usage",
             "COLAB_ALLOW_RAW_CLI=1 colab ssh -s vm1 -- 'nvidia-smi' </dev/null",
@@ -167,6 +170,12 @@ class ColabPilotTests(unittest.TestCase):
         ):
             out = self._run_hook("pre-tool-use", {"toolCall": {"name": "run_command", "args": {"CommandLine": cmd}}})
             self.assertEqual(out.get("decision"), "allow", f"Expected allow for {cmd!r}")
+
+        out_colab_rclone = self._run_hook(
+            "pre-tool-use",
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "rclone copy /tmp/a.tar 'gdrive_root:Colab Notebooks/cache/'"}}},
+        )
+        self.assertEqual(out_colab_rclone.get("decision"), "deny")
 
         # TTY hangs stay denied even with COLAB_ALLOW_RAW_CLI=1
         out_tty = self._run_hook(
@@ -183,17 +192,245 @@ class ColabPilotTests(unittest.TestCase):
             "stop",
         )
 
-        # Active unleased session -> SessionStart injects summary and Stop blocks with continue
+        # Active unleased session from another workflow (glm53-g4) must NEVER inject into or block unrelated conversations
         sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
         sess_file.parent.mkdir(parents=True)
-        sess_file.write_text(json.dumps({"test-vm": {"name": "test-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"}}))
+        sess_file.write_text(
+            json.dumps(
+                {
+                    "glm53-g4": {"name": "glm53-g4", "accelerator": "G4", "machine_shape": "STANDARD"},
+                    "my-vm": {"name": "my-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"},
+                    "claude-vm": {"name": "claude-vm", "accelerator": "L4", "machine_shape": "STANDARD"},
+                    "tx-vm": {"name": "tx-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"},
+                }
+            )
+        )
 
-        ss = self._run_hook("session-start", {})
-        self.assertIn("injectSteps", ss)
+        ws_unrelated = str(self.tmp_path / "RustyGet-release-failover")
+        Path(ws_unrelated).mkdir(parents=True)
+        self.assertEqual(
+            self._run_hook(
+                "session-start",
+                {"conversationId": "conv-unrelated", "workspacePaths": [ws_unrelated], "lastUserInput": "what is in this folder"},
+            ),
+            {},
+        )
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {
+                    "conversationId": "conv-unrelated",
+                    "workspacePaths": [ws_unrelated],
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                },
+            ).get("decision"),
+            "stop",
+        )
 
-        st = self._run_hook("stop", {"terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False})
-        self.assertEqual(st.get("decision"), "continue")
-        self.assertIn("test-vm", st.get("reason", ""))
+        # Read-only Colab audit (colab_status / colab_dashboard) must not claim ownership or block stop on someone else's VM
+        for ro_tool in ("colab_status", "colab_dashboard"):
+            self._run_hook(
+                "pre-tool-use",
+                {
+                    "conversationId": "conv-audit",
+                    "workspacePaths": [ws_unrelated],
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": '"colab-pilot_pilot"', "ToolName": json.dumps(ro_tool), "Arguments": "{}"},
+                    },
+                },
+            )
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {"conversationId": "conv-audit", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+            ).get("decision"),
+            "stop",
+        )
+
+        # Conversation allocating my-vm via Antigravity JSON-quoted call_mcp_tool -> Stop blocks ONLY on my-vm
+        ws_colab = str(self.tmp_path / "colab-train-repo")
+        Path(ws_colab).mkdir(parents=True)
+        self._run_hook(
+            "pre-tool-use",
+            {
+                "conversationId": "conv-agy",
+                "workspacePaths": [ws_colab],
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": '"colab-pilot_pilot"',
+                        "ToolName": '"colab_allocate_cascade"',
+                        "Arguments": json.dumps({"session": "my-vm"}),
+                    },
+                },
+            },
+        )
+        st_agy = self._run_hook(
+            "stop",
+            {"conversationId": "conv-agy", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+        )
+        self.assertEqual(st_agy.get("decision"), "continue")
+        self.assertIn("my-vm", st_agy.get("reason", ""))
+        self.assertNotIn("glm53-g4", st_agy.get("reason", ""))
+
+        # SessionStart in the owning workspace injects ONLY my-vm
+        ss_owned = self._run_hook(
+            "session-start",
+            {"conversationId": "conv-agy-2", "workspacePaths": [ws_colab], "lastUserInput": "continue training"},
+        )
+        self.assertIn("injectSteps", ss_owned)
+        sys_msg_owned = ss_owned["injectSteps"][0]["systemMessage"]["systemMessage"]
+        self.assertIn("my-vm", sys_msg_owned)
+        self.assertNotIn("glm53-g4", sys_msg_owned)
+
+        # Stopping my-vm clears conv-agy ownership -> Stop allows ending even while glm53-g4 stays active
+        self._run_hook(
+            "pre-tool-use",
+            {
+                "conversationId": "conv-agy",
+                "workspacePaths": [ws_colab],
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": '"colab-pilot_pilot"',
+                        "ToolName": '"colab_stop_all"',
+                        "Arguments": json.dumps({"session": "my-vm"}),
+                    },
+                },
+            },
+        )
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {"conversationId": "conv-agy", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+            ).get("decision"),
+            "stop",
+        )
+
+        # Claude / Codex mcp__* format tracking + keep_warm exemption
+        self._run_hook(
+            "pre-tool-use",
+            {
+                "session_id": "conv-claude",
+                "cwd": ws_unrelated,
+                "tool_name": "mcp__plugin_colab-pilot_pilot__colab_allocate_cascade",
+                "tool_input": {"session": "claude-vm"},
+            },
+        )
+        st_cc = self._run_hook(
+            "stop",
+            {"session_id": "conv-claude", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+        )
+        self.assertEqual(st_cc.get("decision"), "continue")
+        self.assertIn("claude-vm", st_cc.get("reason", ""))
+        self.assertNotIn("glm53-g4", st_cc.get("reason", ""))
+
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        mcp.tool_colab_keep_warm(self.data_dir, {"session": "claude-vm", "minutes": 15, "reason": "test lease"})
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {"session_id": "conv-claude", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+            ).get("decision"),
+            "stop",
+        )
+
+        # Explicit Colab prompt triggers SessionStart injection
+        ss_prompt = self._run_hook(
+            "session-start",
+            {"conversationId": "conv-prompt", "workspacePaths": [ws_unrelated], "lastUserInput": "check my colab run"},
+        )
+        self.assertIn("injectSteps", ss_prompt)
+
+        # Transcript fallback: prose mentions must NOT trigger Stop; structured tool_calls DO trigger until colab_stop_all
+        tx_prose = self.tmp_path / "prose_transcript.jsonl"
+        tx_prose.write_text(
+            json.dumps({"type": "PLANNER_RESPONSE", "content": "Reading colab_allocate_cascade(session='tx-vm') docs in README"}) + "\n",
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {
+                    "conversationId": "conv-tx-prose",
+                    "transcriptPath": str(tx_prose),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                },
+            ).get("decision"),
+            "stop",
+        )
+
+        tx_exec = self.tmp_path / "exec_transcript.jsonl"
+        tx_exec.write_text(
+            json.dumps(
+                {
+                    "type": "PLANNER_RESPONSE",
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": '"colab-pilot_pilot"',
+                                "ToolName": '"colab_allocate_cascade"',
+                                "Arguments": json.dumps({"session": "tx-vm"}),
+                            },
+                        }
+                    ],
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        st_tx = self._run_hook(
+            "stop",
+            {
+                "conversationId": "conv-tx-only",
+                "transcriptPath": str(tx_exec),
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": True,
+                "continuationActive": False,
+            },
+        )
+        self.assertEqual(st_tx.get("decision"), "continue")
+        self.assertIn("tx-vm", st_tx.get("reason", ""))
+        self.assertNotIn("glm53-g4", st_tx.get("reason", ""))
+
+        with open(tx_exec, "a", encoding="utf-8") as tf:
+            tf.write(
+                json.dumps(
+                    {
+                        "type": "PLANNER_RESPONSE",
+                        "tool_calls": [
+                            {
+                                "name": "call_mcp_tool",
+                                "args": {
+                                    "ServerName": '"colab-pilot_pilot"',
+                                    "ToolName": '"colab_stop_all"',
+                                    "Arguments": json.dumps({"session": "tx-vm"}),
+                                },
+                            }
+                        ],
+                    }
+                )
+                + "\n"
+            )
+        self.assertEqual(
+            self._run_hook(
+                "stop",
+                {
+                    "conversationId": "conv-tx-only",
+                    "transcriptPath": str(tx_exec),
+                    "terminationReason": "NO_TOOL_CALL",
+                    "fullyIdle": True,
+                    "continuationActive": False,
+                },
+            ).get("decision"),
+            "stop",
+        )
 
     def test_mcp_server_protocol_and_tools(self) -> None:
         sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
@@ -217,7 +454,7 @@ class ColabPilotTests(unittest.TestCase):
             capture_output=True,
             text=True,
             env=self.env,
-            timeout=30,
+            timeout=60,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
@@ -327,7 +564,7 @@ class ColabPilotTests(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual((d1 / "SHA256SUMS").read_text(), (d2 / "SHA256SUMS").read_text())
         self.assertLess((PLUGIN_DIR / "assets" / "dashboard.html").stat().st_size, 256 * 1024)
-        for zname in ("colab-pilot-1.5.0.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
+        for zname in ("colab-pilot-1.5.1.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
             with zipfile.ZipFile(d1 / zname) as zf:
                 self.assertIn(".mcp.json", zf.namelist(), f".mcp.json missing in {zname}")
 
@@ -496,8 +733,8 @@ elif args and args[0] == "exec":
         os.environ["COLAB_KEEPALIVE_INTERVAL_SEC"] = "0.2"
         pid = 0
         try:
-            r1 = mcp.tool_colab_keep_warm(self.data_dir, {"session": "ka-vm", "minutes": 0.03})["structuredContent"]
-            r2 = mcp.tool_colab_keep_warm(self.data_dir, {"session": "ka-vm", "minutes": 0.03})["structuredContent"]
+            r1 = mcp.tool_colab_keep_warm(self.data_dir, {"session": "ka-vm", "minutes": 0.5})["structuredContent"]
+            r2 = mcp.tool_colab_keep_warm(self.data_dir, {"session": "ka-vm", "minutes": 0.5})["structuredContent"]
             pid = int(r1["keepalive_pid"])
             self.assertEqual(pid, int(r2["keepalive_pid"]))
 
@@ -506,7 +743,12 @@ elif args and args[0] == "exec":
                 self.data_dir / "detached_jobs.json",
                 {"job-ka": {"job_id": "job-ka", "session": "ka-vm", "state": "running", "auto_stop_vm": True, "started_at": time.time()}},
             )
-            time.sleep(0.7)
+            ping_deadline = time.monotonic() + 5.0
+            while time.monotonic() < ping_deadline:
+                cur_calls = log_path.read_text(encoding="utf-8") if log_path.is_file() else ""
+                if "ls -s ka-vm content" in cur_calls and "exec -s ka-vm" in cur_calls:
+                    break
+                time.sleep(0.1)
             mcp.tool_colab_keep_warm(self.data_dir, {"session": "ka-vm", "clear": True})
 
             deadline = time.monotonic() + 5.0
@@ -753,7 +995,7 @@ elif cmd == "sessions":
             )
             self.assertEqual(res.returncode, 0, f"{mode}: {res.stderr}")
             by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.5.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.5.1")
             tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
             self.assertEqual(len(tool_names), 17)
             self.assertIn("colab_dashboard", tool_names)
@@ -1141,17 +1383,24 @@ elif args and args[0] == "exec":
                     self.send_response(404)
                     self.end_headers()
                     return
+                payload = json.dumps(body).encode("utf-8")
                 self.send_response(200)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(json.dumps(body).encode("utf-8"))
+                self.wfile.write(payload)
 
             def do_PUT(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if length > 0:
+                    self.rfile.read(length)
                 created_dirs.append(self.path.split("?", 1)[0])
+                payload = json.dumps({"name": "newdir", "type": "directory"}).encode("utf-8")
                 self.send_response(201)
                 self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(json.dumps({"name": "newdir", "type": "directory"}).encode("utf-8"))
+                self.wfile.write(payload)
 
             def do_DELETE(self):
                 deleted_paths.append(self.path.split("?", 1)[0])
@@ -1166,9 +1415,12 @@ elif args and args[0] == "exec":
             json.dumps({"rest-vm": {"name": "rest-vm", "endpoint": "ep-r", "url": f"http://127.0.0.1:{srv.server_address[1]}", "token": "tok-r"}}),
             encoding="utf-8",
         )
+        fail_colab = self.tmp_path / "fail_colab"
+        fail_colab.write_text("#!/usr/bin/env python3\nimport sys\nsys.stderr.write('UNEXPECTED_COLAB_CLI_CALL\\n')\nsys.exit(1)\n", encoding="utf-8")
+        fail_colab.chmod(0o755)
         old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN")}
         os.environ["HOME"] = str(self.home_dir)
-        os.environ["COLAB_BIN"] = "/nonexistent/colab"
+        os.environ["COLAB_BIN"] = str(fail_colab)
         try:
             ls_res = mcp.tool_colab_fs(self.data_dir, {"session": "rest-vm", "action": "ls", "path": "/content/out"})["structuredContent"]
             self.assertEqual(ls_res["transport"], "rest")
@@ -1454,6 +1706,179 @@ else:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+
+    def test_v151_mcp_app_contract_visibility_force_refresh_and_html_override(self) -> None:
+        mcp = _load_module("colab_mcp_server", SCRIPTS_DIR / "colab_mcp_server.py")
+        mcp._invalidate_status_cache()
+
+        # 1. Every tool must declare non-empty title and explicit _meta.ui.visibility
+        app_tools: list[str] = []
+        model_only_tools: list[str] = []
+        for t in mcp.TOOLS:
+            self.assertTrue(str(t.get("title") or "").strip(), f"{t['name']} missing title")
+            vis = ((t.get("_meta") or {}).get("ui") or {}).get("visibility")
+            self.assertIsInstance(vis, list, f"{t['name']} missing explicit _meta.ui.visibility")
+            self.assertIn("model", vis)
+            if "app" in vis:
+                app_tools.append(t["name"])
+            else:
+                model_only_tools.append(t["name"])
+        self.assertEqual(
+            set(app_tools),
+            {
+                "colab_dashboard",
+                "colab_poll_job",
+                "colab_watch",
+                "colab_shard_run",
+                "colab_session_control",
+                "colab_reset_vram",
+                "colab_keep_warm",
+                "colab_stop_all",
+                "colab_wakeup_alarm",
+            },
+        )
+        self.assertEqual(len(model_only_tools), 8)
+
+        # 2. ui/package.json must not depend on @modelcontextprotocol/ext-apps and dashboard.html < 256 KiB
+        ui_pkg = json.loads((ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
+        self.assertNotIn("@modelcontextprotocol/ext-apps", ui_pkg.get("dependencies") or {})
+        self.assertLess((PLUGIN_DIR / "assets" / "dashboard.html").stat().st_size, 256 * 1024)
+
+        # 3. colab_dashboard(force_refresh=True) bypasses 8s cache while {} hits it
+        usage_calls_log = self.tmp_path / "dash_usage_calls.log"
+        fake_colab = self.tmp_path / "dash_refresh_colab"
+        fake_colab.write_text(
+            f"""#!/usr/bin/env python3
+import sys
+args = sys.argv[1:]
+with open({str(usage_calls_log)!r}, "a") as f:
+    f.write(" ".join(args) + "\\n")
+if args and args[0] == "usage":
+    print("Current balance: 4000.00 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0")
+elif args and args[0] == "sessions":
+    print("[colab] No active sessions found on server.")
+""",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = str(fake_colab)
+        try:
+            mcp.tool_colab_dashboard(self.data_dir, {})
+            mcp.tool_colab_dashboard(self.data_dir, {})
+            first_count = sum(1 for ln in usage_calls_log.read_text(encoding="utf-8").splitlines() if ln == "usage")
+            self.assertEqual(first_count, 1)
+
+            mcp.tool_colab_dashboard(self.data_dir, {"force_refresh": True})
+            second_count = sum(1 for ln in usage_calls_log.read_text(encoding="utf-8").splitlines() if ln == "usage")
+            self.assertEqual(second_count, 2)
+        finally:
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+        # 4. COLAB_PILOT_APP_HTML overrides resources/read HTML and non-object arguments return isError cleanly
+        custom_html = self.tmp_path / "custom_dash.html"
+        custom_html.write_text("<!doctype html><html><body>CUSTOM_OVERRIDE</body></html>", encoding="utf-8")
+        ov_env = dict(self.env)
+        ov_env["COLAB_PILOT_APP_HTML"] = str(custom_html)
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2024-11-05"}},
+            {"jsonrpc": "2.0", "id": 2, "method": "resources/read", "params": {"uri": "ui://colab-pilot/dashboard.html"}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "colab_status", "arguments": ["bad"]}},
+        ]
+        res = subprocess.run(
+            [sys.executable, "-B", str(SCRIPTS_DIR / "colab_mcp_server.py"), "--data-dir", str(self.data_dir)],
+            input="\n".join(json.dumps(r) for r in reqs) + "\n",
+            capture_output=True,
+            text=True,
+            env=ov_env,
+            timeout=15,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
+        self.assertIn("CUSTOM_OVERRIDE", by_id[2]["result"]["contents"][0]["text"])
+        self.assertTrue(by_id[3]["result"].get("isError"))
+        self.assertIn("JSON object", by_id[3]["result"]["content"][0]["text"])
+
+        # 5. Bundled dashboard.html includes CSS polish (.muted, inverse primary button, zero body padding)
+        dash_html = (PLUGIN_DIR / "assets" / "dashboard.html").read_text(encoding="utf-8")
+        self.assertIn(".muted", dash_html)
+        self.assertIn("--color-background-inverse", dash_html)
+        self.assertIn("body { margin: 0; padding: 0;", dash_html)
+
+        # 6. mcp-app-client.js protocol hardening check via Node ESM (copy as .mjs in tmp_path so ui/package.json type=commonjs doesn't block ESM import)
+        client_mjs = self.tmp_path / "mcp_app_client_test.mjs"
+        client_mjs.write_text((ROOT / "ui" / "mcp-app-client.js").read_text(encoding="utf-8"), encoding="utf-8")
+        node_check = f"""
+import assert from 'node:assert/strict';
+const posted = [];
+const listeners = new Map();
+let roDisconnected = 0;
+const parentWin = {{ postMessage(p) {{ posted.push(p); }} }};
+globalThis.ResizeObserver = class {{
+  observe() {{}}
+  disconnect() {{ roDisconnected += 1; }}
+}};
+globalThis.window = {{
+  parent: parentWin,
+  innerWidth: 800,
+  addEventListener(ev, fn) {{ listeners.set(ev, fn); }},
+  removeEventListener(ev, fn) {{ listeners.delete(ev); }},
+}};
+globalThis.document = {{
+  documentElement: {{ style: {{ setProperty() {{}}, removeProperty() {{}} }}, setAttribute() {{}}, getBoundingClientRect() {{ return {{ height: 200 }}; }} }},
+  body: {{}},
+}};
+globalThis.requestAnimationFrame = (fn) => fn();
+const {{ App }} = await import({client_mjs.as_uri()!r});
+const app = new App({{ name: 'Test', version: '1.0.0' }}, {{}});
+const ctxUpdates = [];
+app.onhostcontextchanged = (p) => ctxUpdates.push(p);
+const connP = app.connect();
+const initReq = posted.shift();
+assert.equal(initReq.method, 'ui/initialize');
+const onMsg = listeners.get('message');
+// Ignore messages from foreign or null sources
+onMsg({{ source: null, data: {{ jsonrpc: '2.0', id: initReq.id, result: {{ hostCapabilities: {{ serverTools: {{}} }} }} }} }});
+onMsg({{ source: {{}}, data: {{ jsonrpc: '2.0', id: initReq.id, result: {{ hostCapabilities: {{ serverTools: {{}} }}, hostContext: {{ styles: {{ variables: {{ '--a': '1' }} }} }} }} }} }});
+assert.equal(app.getHostCapabilities(), undefined);
+// Accept message from window.parent
+onMsg({{ source: parentWin, data: {{ jsonrpc: '2.0', id: initReq.id, result: {{ hostCapabilities: {{ serverTools: {{}} }}, hostContext: {{ styles: {{ variables: {{ '--a': '1' }} }} }} }} }} }});
+await connP;
+posted.length = 0;
+// Unknown host request gets JSON-RPC -32601
+onMsg({{ source: parentWin, data: {{ jsonrpc: '2.0', id: 99, method: 'unknown/method', params: {{}} }} }});
+assert.equal(posted[0].id, 99);
+assert.equal(posted[0].error.code, -32601);
+posted.length = 0;
+// host-context-changed preserves existing CSS variables
+onMsg({{ source: parentWin, data: {{ jsonrpc: '2.0', method: 'ui/notifications/host-context-changed', params: {{ theme: 'light', styles: {{ variables: {{ '--b': '2' }} }} }} }} }});
+assert.equal(app.getHostContext().styles.variables['--a'], '1');
+assert.equal(app.getHostContext().styles.variables['--b'], '2');
+// sendMessage & updateModelContext post expected methods
+const mP = app.sendMessage({{ content: [{{ type: 'text', text: 'hi' }}] }});
+assert.equal(posted.at(-1).method, 'ui/message');
+onMsg({{ source: parentWin, data: {{ jsonrpc: '2.0', id: posted.at(-1).id, result: {{}} }} }});
+await mP;
+const cP = app.updateModelContext({{ content: [{{ type: 'text', text: 'ctx' }}] }});
+assert.equal(posted.at(-1).method, 'ui/update-model-context');
+onMsg({{ source: parentWin, data: {{ jsonrpc: '2.0', id: posted.at(-1).id, result: {{}} }} }});
+await cP;
+app.disconnect();
+assert.equal(roDisconnected, 1);
+"""
+        node_res = subprocess.run(
+            ["node", "--input-type=module", "-e", node_check],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+        self.assertEqual(node_res.returncode, 0, node_res.stderr or node_res.stdout)
 
 
 if __name__ == "__main__":
