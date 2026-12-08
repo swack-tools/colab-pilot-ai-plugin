@@ -567,6 +567,8 @@ class ColabPilotTests(unittest.TestCase):
         for zname in ("colab-pilot-1.5.1.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
             with zipfile.ZipFile(d1 / zname) as zf:
                 self.assertIn(".mcp.json", zf.namelist(), f".mcp.json missing in {zname}")
+                if zname == "colab-pilot-codex.zip":
+                    self.assertIn("hooks/codex-hooks.json", zf.namelist(), f"hooks/codex-hooks.json missing in {zname}")
 
     def test_async_drive_stage_transfer_and_concurrent_dashboard(self) -> None:
         rclone_conf = self.home_dir / ".config" / "rclone" / "colab_gdrive_root.conf"
@@ -964,10 +966,47 @@ elif cmd == "sessions":
     def test_mcp_json_and_hooks_work_for_both_claude_and_codex_roots(self) -> None:
         mcp_cfg = json.loads((PLUGIN_DIR / ".mcp.json").read_text(encoding="utf-8"))
         hooks_cfg = json.loads((PLUGIN_DIR / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+        codex_manifest = json.loads((PLUGIN_DIR / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        self.assertEqual(codex_manifest.get("hooks"), "./hooks/codex-hooks.json")
+        codex_hooks_cfg = json.loads((PLUGIN_DIR / "hooks" / "codex-hooks.json").read_text(encoding="utf-8"))
         pilot = mcp_cfg["mcpServers"]["pilot"]
         raw_cmd = pilot["args"][1]
         self.assertNotIn("${CLAUDE_PLUGIN_ROOT:-${", raw_cmd)
         self.assertNotIn("${CLAUDE_PLUGIN_ROOT:-${", json.dumps(hooks_cfg))
+        self.assertNotIn("${CLAUDE_PLUGIN_ROOT:-${", json.dumps(codex_hooks_cfg))
+
+        # Verify Claude hook launcher still works with CLAUDE_PLUGIN_ROOT and preserves Claude format
+        claude_hook_env = {
+            k: v
+            for k, v in self.env.items()
+            if k not in ("CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA")
+        }
+        claude_hook_env["CLAUDE_PLUGIN_ROOT"] = str(PLUGIN_DIR)
+        claude_hook_env["CLAUDE_PLUGIN_DATA"] = str(self.data_dir)
+        claude_pre_cmd = hooks_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        claude_pre_res = subprocess.run(
+            claude_pre_cmd,
+            shell=True,
+            input=json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pwd"}}),
+            capture_output=True,
+            text=True,
+            env=claude_hook_env,
+            timeout=10,
+        )
+        self.assertEqual(claude_pre_res.returncode, 0, claude_pre_res.stderr)
+        self.assertEqual(json.loads(claude_pre_res.stdout), {"decision": "allow"})
+        claude_stop_cmd = hooks_cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
+        claude_stop_res = subprocess.run(
+            claude_stop_cmd,
+            shell=True,
+            input=json.dumps({"hook_event_name": "Stop", "session_id": "claude-conv-1"}),
+            capture_output=True,
+            text=True,
+            env=claude_hook_env,
+            timeout=10,
+        )
+        self.assertEqual(claude_stop_res.returncode, 0, claude_stop_res.stderr)
+        self.assertEqual(json.loads(claude_stop_res.stdout), {"decision": "stop"})
 
         for mode in ("codex_subst", "claude_env"):
             env = {k: v for k, v in self.env.items() if k not in ("CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA")}
@@ -1879,6 +1918,193 @@ assert.equal(roDisconnected, 1);
             timeout=15,
         )
         self.assertEqual(node_res.returncode, 0, node_res.stderr or node_res.stdout)
+
+    def test_codex_packaged_hooks_wire_contract(self) -> None:
+        codex_manifest = json.loads((PLUGIN_DIR / ".codex-plugin" / "plugin.json").read_text(encoding="utf-8"))
+        hooks_rel = codex_manifest["hooks"]
+        hooks_cfg = json.loads((PLUGIN_DIR / hooks_rel).read_text(encoding="utf-8"))
+        claude_hooks_cfg = json.loads((PLUGIN_DIR / "hooks" / "hooks.json").read_text(encoding="utf-8"))
+
+        pre_cmd = hooks_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        stop_cmd = hooks_cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
+        claude_pre_cmd = claude_hooks_cfg["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+
+        codex_env = {
+            k: v
+            for k, v in self.env.items()
+            if k not in ("CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA")
+        }
+        codex_env["CLAUDE_PLUGIN_ROOT"] = str(PLUGIN_DIR)
+        codex_env["PLUGIN_ROOT"] = str(PLUGIN_DIR)
+        codex_env["CLAUDE_PLUGIN_DATA"] = str(self.data_dir)
+        codex_env["PLUGIN_DATA"] = str(self.data_dir)
+
+        def run_packaged(cmd_str: str, raw_stdin: str) -> dict:
+            res = subprocess.run(
+                cmd_str,
+                shell=True,
+                input=raw_stdin,
+                capture_output=True,
+                text=True,
+                env=codex_env,
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            return json.loads(res.stdout)
+
+        # PreToolUse: ordinary Bash -> {}
+        self.assertEqual(
+            run_packaged(
+                pre_cmd,
+                json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pwd"}}),
+            ),
+            {},
+        )
+
+        # PreToolUse: permitted Colab CLI command -> {}
+        self.assertEqual(
+            run_packaged(
+                pre_cmd,
+                json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "COLAB_ALLOW_RAW_CLI=1 colab usage"},
+                    }
+                ),
+            ),
+            {},
+        )
+
+        # PreToolUse: denied Bash -> hookSpecificOutput deny with existing guardrail reason
+        denied_raw = run_packaged(
+            pre_cmd,
+            json.dumps({"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "colab usage"}}),
+        )
+        self.assertEqual(set(denied_raw), {"hookSpecificOutput"})
+        self.assertEqual(
+            set(denied_raw["hookSpecificOutput"]),
+            {"hookEventName", "permissionDecision", "permissionDecisionReason"},
+        )
+        self.assertEqual(denied_raw["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertEqual(denied_raw["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("Blocked raw `colab usage`", denied_raw["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIn("colab_status()", denied_raw["hookSpecificOutput"]["permissionDecisionReason"])
+
+        denied_tty = run_packaged(
+            pre_cmd,
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "tool_name": "Bash",
+                    "tool_input": {"command": "colab drivemount -s vm1"},
+                }
+            ),
+        )
+        self.assertEqual(denied_tty["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("colab drivemount", denied_tty["hookSpecificOutput"]["permissionDecisionReason"])
+
+        # PreToolUse: Colab MCP ownership tracking -> {} and persists session ownership
+        ws_dir = self.tmp_path / "codex_ws"
+        ws_dir.mkdir(parents=True, exist_ok=True)
+        mcp_out = run_packaged(
+            pre_cmd,
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "codex-conv-1",
+                    "cwd": str(ws_dir),
+                    "tool_name": "mcp__colab-pilot__colab_allocate_cascade",
+                    "tool_input": {"session": "codex-vm"},
+                }
+            ),
+        )
+        self.assertEqual(mcp_out, {})
+        ownership = json.loads((self.data_dir / "conversation_sessions.json").read_text(encoding="utf-8"))
+        self.assertIn("codex-vm", ownership["conversations"]["codex-conv-1"]["sessions"])
+
+        # PreToolUse: exception fallback (valid non-dict JSON "[]") -> {} for Codex, {"decision": "allow"} for Claude
+        self.assertEqual(run_packaged(pre_cmd, "[]"), {})
+        self.assertEqual(run_packaged(claude_pre_cmd, "[]"), {"decision": "allow"})
+
+        # Stop checks with fixture sessions.json and stubbed colab usage
+        sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
+        sess_file.parent.mkdir(parents=True, exist_ok=True)
+        sess_file.write_text(
+            json.dumps(
+                {
+                    "codex-vm": {"name": "codex-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"},
+                    "other-vm": {"name": "other-vm", "accelerator": "T4", "machine_shape": "STANDARD"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # Ordinary Stop (unrelated conversation) -> {}
+        self.assertEqual(
+            run_packaged(stop_cmd, json.dumps({"hook_event_name": "Stop", "session_id": "unrelated-conv"})),
+            {},
+        )
+
+        # Another conversation's session -> {}
+        mcp_other = run_packaged(
+            pre_cmd,
+            json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "other-conv",
+                    "cwd": str(ws_dir),
+                    "tool_name": "mcp__colab-pilot__colab_allocate_cascade",
+                    "tool_input": {"session": "other-vm"},
+                }
+            ),
+        )
+        self.assertEqual(mcp_other, {})
+        # Remove other-vm from active sessions.json so other-conv has no active owned session even though codex-vm is active
+        sess_file.write_text(
+            json.dumps({"codex-vm": {"name": "codex-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            run_packaged(stop_cmd, json.dumps({"hook_event_name": "Stop", "session_id": "other-conv"})),
+            {},
+        )
+
+        # Owned unleased non-detached session -> {"decision": "block", "reason": ...}
+        stop_block = run_packaged(stop_cmd, json.dumps({"hook_event_name": "Stop", "session_id": "codex-conv-1"}))
+        self.assertEqual(set(stop_block), {"decision", "reason"})
+        self.assertEqual(stop_block["decision"], "block")
+        self.assertIn("Colab Pilot CU Guardrail", stop_block["reason"])
+        self.assertIn("codex-vm", stop_block["reason"])
+
+        # Follow-up Stop with stop_hook_active: true -> {}
+        self.assertEqual(
+            run_packaged(
+                stop_cmd,
+                json.dumps({"hook_event_name": "Stop", "session_id": "codex-conv-1", "stop_hook_active": True}),
+            ),
+            {},
+        )
+
+        # Leased session -> {}
+        kept_path = self.data_dir / "kept_sessions.json"
+        kept_path.write_text(json.dumps({"codex-vm": {"expires_at": time.time() + 600}}), encoding="utf-8")
+        self.assertEqual(
+            run_packaged(stop_cmd, json.dumps({"hook_event_name": "Stop", "session_id": "codex-conv-1"})),
+            {},
+        )
+        kept_path.unlink()
+
+        # Detached session -> {}
+        detached_path = self.data_dir / "detached_jobs.json"
+        detached_path.write_text(
+            json.dumps({"job-1": {"session": "codex-vm", "state": "running"}}),
+            encoding="utf-8",
+        )
+        self.assertEqual(
+            run_packaged(stop_cmd, json.dumps({"hook_event_name": "Stop", "session_id": "codex-conv-1"})),
+            {},
+        )
 
 
 if __name__ == "__main__":
