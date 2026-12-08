@@ -62,6 +62,16 @@ agy_hooks = load_json(PLUGIN / "hooks.json")
 check(list(agy_hooks) == ["colab-pilot"], f"hooks.json: expected ['colab-pilot'], got {list(agy_hooks)}")
 cc_hooks = load_json(PLUGIN / "hooks" / "hooks.json")
 check(isinstance(cc_hooks.get("hooks"), dict) and set(cc_hooks["hooks"]) == {"SessionStart", "PreToolUse", "Stop"}, "hooks/hooks.json invalid")
+for hook_event in ("SessionStart", "PreToolUse", "Stop"):
+    entries = (cc_hooks.get("hooks") or {}).get(hook_event) or []
+    cmds = [
+        str(h.get("command") or "")
+        for entry in entries
+        if isinstance(entry, dict)
+        for h in (entry.get("hooks") or [])
+        if isinstance(h, dict)
+    ]
+    check(cmds and all("--client claude" in c for c in cmds), f"hooks/hooks.json: {hook_event} command must include '--client claude'")
 check(codex.get("hooks") == "./hooks/codex-hooks.json", ".codex-plugin/plugin.json: hooks must point to './hooks/codex-hooks.json'")
 codex_hooks = load_json(PLUGIN / "hooks" / "codex-hooks.json")
 check(isinstance(codex_hooks.get("hooks"), dict) and set(codex_hooks["hooks"]) == {"SessionStart", "PreToolUse", "Stop"}, "hooks/codex-hooks.json invalid")

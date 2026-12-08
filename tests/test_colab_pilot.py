@@ -994,7 +994,7 @@ elif cmd == "sessions":
             timeout=10,
         )
         self.assertEqual(claude_pre_res.returncode, 0, claude_pre_res.stderr)
-        self.assertEqual(json.loads(claude_pre_res.stdout), {"decision": "allow"})
+        self.assertEqual(json.loads(claude_pre_res.stdout), {})
         claude_stop_cmd = hooks_cfg["hooks"]["Stop"][0]["hooks"][0]["command"]
         claude_stop_res = subprocess.run(
             claude_stop_cmd,
@@ -1006,7 +1006,7 @@ elif cmd == "sessions":
             timeout=10,
         )
         self.assertEqual(claude_stop_res.returncode, 0, claude_stop_res.stderr)
-        self.assertEqual(json.loads(claude_stop_res.stdout), {"decision": "stop"})
+        self.assertEqual(json.loads(claude_stop_res.stdout), {})
 
         for mode in ("codex_subst", "claude_env"):
             env = {k: v for k, v in self.env.items() if k not in ("CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA")}
@@ -2023,9 +2023,9 @@ assert.equal(roDisconnected, 1);
         ownership = json.loads((self.data_dir / "conversation_sessions.json").read_text(encoding="utf-8"))
         self.assertIn("codex-vm", ownership["conversations"]["codex-conv-1"]["sessions"])
 
-        # PreToolUse: exception fallback (valid non-dict JSON "[]") -> {} for Codex, {"decision": "allow"} for Claude
+        # PreToolUse: exception fallback (valid non-dict JSON "[]") -> {} for Codex and Claude
         self.assertEqual(run_packaged(pre_cmd, "[]"), {})
-        self.assertEqual(run_packaged(claude_pre_cmd, "[]"), {"decision": "allow"})
+        self.assertEqual(run_packaged(claude_pre_cmd, "[]"), {})
 
         # Stop checks with fixture sessions.json and stubbed colab usage
         sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
@@ -2724,6 +2724,293 @@ console.log('SIDECAR_STORE_OK');
         for other_zip in (claude_zip, codex_zip):
             with zipfile.ZipFile(other_zip) as zf:
                 self.assertFalse(any(n.startswith("sidecars/") for n in zf.namelist()), f"Unexpected sidecars in {other_zip.name}")
+
+    def test_claude_and_antigravity_packaged_hook_wire_contracts(self) -> None:
+        import contextlib
+        import io
+        import shlex
+        from unittest import mock
+
+        claude_cfg = json.loads((PLUGIN_DIR / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]
+        codex_cfg = json.loads((PLUGIN_DIR / "hooks" / "codex-hooks.json").read_text(encoding="utf-8"))["hooks"]
+        agy_cfg = json.loads((PLUGIN_DIR / "hooks.json").read_text(encoding="utf-8"))["colab-pilot"]
+
+        cmds_claude = {
+            "SessionStart": claude_cfg["SessionStart"][0]["hooks"][0]["command"],
+            "PreToolUse": claude_cfg["PreToolUse"][0]["hooks"][0]["command"],
+            "Stop": claude_cfg["Stop"][0]["hooks"][0]["command"],
+        }
+        cmds_agy = {
+            "SessionStart": agy_cfg["SessionStart"][0]["command"],
+            "PreToolUse": agy_cfg["PreToolUse"][0]["hooks"][0]["command"],
+            "Stop": agy_cfg["Stop"][0]["command"],
+        }
+
+        def run_packaged(cmd: str, payload: dict, env_override: dict[str, str], cwd: Path) -> dict:
+            res = subprocess.run(
+                shlex.split(cmd),
+                input=json.dumps(payload),
+                capture_output=True,
+                text=True,
+                env=env_override,
+                cwd=str(cwd),
+                timeout=10,
+            )
+            self.assertEqual(res.returncode, 0, f"cmd={cmd!r} stderr={res.stderr}")
+            return json.loads(res.stdout)
+
+        # 1. Packaged Claude hooks/hooks.json (--client claude)
+        sub_root = self.tmp_path / "wire_claude"
+        home_dir = sub_root / "home"
+        data_dir = sub_root / "data"
+        ws_colab = sub_root / "ws-colab"
+        ws_unrelated = sub_root / "ws-unrelated"
+        for d in (home_dir, data_dir, ws_colab, ws_unrelated):
+            d.mkdir(parents=True, exist_ok=True)
+
+        claude_env = {
+            k: v
+            for k, v in self.env.items()
+            if k not in ("CLAUDE_PLUGIN_ROOT", "PLUGIN_ROOT", "CLAUDE_PLUGIN_DATA", "PLUGIN_DATA")
+        }
+        claude_env["HOME"] = str(home_dir)
+        claude_env["PLUGIN_DATA"] = str(data_dir)
+        claude_env["CLAUDE_PLUGIN_ROOT"] = str(PLUGIN_DIR)
+
+        sess_file = home_dir / ".config" / "colab-cli" / "sessions.json"
+        sess_file.parent.mkdir(parents=True, exist_ok=True)
+        sess_file.write_text(
+            json.dumps(
+                {
+                    "other-vm": {"name": "other-vm", "accelerator": "L4", "machine_shape": "STANDARD"},
+                    "cc-vm": {"name": "cc-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        # PreToolUse ordinary Bash -> {}
+        self.assertEqual(
+            run_packaged(
+                cmds_claude["PreToolUse"],
+                {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "pwd"}},
+                claude_env,
+                ws_unrelated,
+            ),
+            {},
+        )
+
+        # PreToolUse denied Bash -> hookSpecificOutput deny
+        out_deny = run_packaged(
+            cmds_claude["PreToolUse"],
+            {"hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "colab usage"}},
+            claude_env,
+            ws_unrelated,
+        )
+        self.assertEqual(set(out_deny.keys()), {"hookSpecificOutput"})
+        self.assertEqual(out_deny["hookSpecificOutput"]["hookEventName"], "PreToolUse")
+        self.assertEqual(out_deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        self.assertIn("colab_status", out_deny["hookSpecificOutput"]["permissionDecisionReason"])
+
+        # PreToolUse MCP ownership tracking -> {} and persists ownership
+        sid = "sess-claude-1"
+        self.assertEqual(
+            run_packaged(
+                cmds_claude["PreToolUse"],
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": sid,
+                    "cwd": str(ws_colab),
+                    "tool_name": "mcp__plugin_colab-pilot_pilot__colab_allocate_cascade",
+                    "tool_input": {"session": "cc-vm"},
+                },
+                claude_env,
+                ws_colab,
+            ),
+            {},
+        )
+        ownership = json.loads((data_dir / "conversation_sessions.json").read_text(encoding="utf-8"))
+        self.assertIn("cc-vm", ownership["conversations"][sid]["sessions"])
+
+        # SessionStart silent in unrelated workspace, additionalContext in owning workspace
+        self.assertEqual(
+            run_packaged(
+                cmds_claude["SessionStart"],
+                {"hook_event_name": "SessionStart", "session_id": "sess-other", "cwd": str(ws_unrelated), "prompt": "list files"},
+                claude_env,
+                ws_unrelated,
+            ),
+            {},
+        )
+        out_ss_owned = run_packaged(
+            cmds_claude["SessionStart"],
+            {"hook_event_name": "SessionStart", "session_id": f"{sid}-followup", "cwd": str(ws_colab), "prompt": "resume"},
+            claude_env,
+            ws_colab,
+        )
+        self.assertNotIn("injectSteps", out_ss_owned)
+        self.assertEqual(out_ss_owned["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("cc-vm", out_ss_owned["hookSpecificOutput"]["additionalContext"])
+        self.assertNotIn("other-vm", out_ss_owned["hookSpecificOutput"]["additionalContext"])
+
+        # Codex SessionStart in owning workspace also emits additionalContext (no injectSteps)
+        codex_ss_cmd = codex_cfg["SessionStart"][0]["hooks"][0]["command"]
+        codex_ss_env = dict(claude_env)
+        codex_ss_env.pop("CLAUDE_PLUGIN_ROOT", None)
+        codex_ss_env["PLUGIN_ROOT"] = str(PLUGIN_DIR)
+        out_codex_ss = run_packaged(
+            codex_ss_cmd,
+            {"hook_event_name": "SessionStart", "session_id": "sess-cx-ss", "cwd": str(ws_colab), "prompt": "resume"},
+            codex_ss_env,
+            ws_colab,
+        )
+        self.assertNotIn("injectSteps", out_codex_ss)
+        self.assertEqual(out_codex_ss["hookSpecificOutput"]["hookEventName"], "SessionStart")
+        self.assertIn("cc-vm", out_codex_ss["hookSpecificOutput"]["additionalContext"])
+
+        # Stop: ordinary / unrelated -> {}
+        self.assertEqual(
+            run_packaged(
+                cmds_claude["Stop"],
+                {"hook_event_name": "Stop", "session_id": "sess-other", "cwd": str(ws_unrelated)},
+                claude_env,
+                ws_unrelated,
+            ),
+            {},
+        )
+
+        # Stop: owned, unleased, non-detached -> {"decision": "block", "reason": ...}
+        out_stop_block = run_packaged(
+            cmds_claude["Stop"],
+            {"hook_event_name": "Stop", "session_id": sid},
+            claude_env,
+            ws_colab,
+        )
+        self.assertEqual(set(out_stop_block.keys()), {"decision", "reason"})
+        self.assertEqual(out_stop_block["decision"], "block")
+        self.assertIn("cc-vm", out_stop_block["reason"])
+        self.assertNotIn("other-vm", out_stop_block["reason"])
+
+        # Stop: stop_hook_active=True -> {}
+        self.assertEqual(
+            run_packaged(
+                cmds_claude["Stop"],
+                {"hook_event_name": "Stop", "session_id": sid, "stop_hook_active": True},
+                claude_env,
+                ws_colab,
+            ),
+            {},
+        )
+
+        # Stop: detached job exempts session -> {}
+        det_path = data_dir / "detached_jobs.json"
+        det_path.write_text(json.dumps({"job-1": {"session": "cc-vm", "state": "running"}}), encoding="utf-8")
+        self.assertEqual(
+            run_packaged(cmds_claude["Stop"], {"hook_event_name": "Stop", "session_id": sid}, claude_env, ws_colab),
+            {},
+        )
+        det_path.unlink()
+
+        # Stop: active keep-warm lease exempts session -> {}
+        mcp = _load_module("colab_mcp_server_hook_test", SCRIPTS_DIR / "colab_mcp_server.py")
+        mcp.tool_colab_keep_warm(data_dir, {"session": "cc-vm", "minutes": 15, "reason": "test lease"})
+
+        def _cleanup_sub_daemon(dd: Path = data_dir) -> None:
+            kd = dd / "keepalive_daemon.json"
+            if not kd.is_file():
+                return
+            try:
+                pid = json.loads(kd.read_text(encoding="utf-8")).get("pid")
+                if isinstance(pid, int) and pid > 0:
+                    os.kill(pid, 15)
+            except Exception:
+                pass
+
+        self.addCleanup(_cleanup_sub_daemon)
+        self.assertEqual(
+            run_packaged(cmds_claude["Stop"], {"hook_event_name": "Stop", "session_id": sid}, claude_env, ws_colab),
+            {},
+        )
+
+        # 2. Packaged Antigravity hooks.json (--client antigravity)
+        agy_sess = self.home_dir / ".config" / "colab-cli" / "sessions.json"
+        agy_sess.parent.mkdir(parents=True, exist_ok=True)
+        agy_sess.write_text(json.dumps({"agy-vm": {"name": "agy-vm", "accelerator": "A100", "machine_shape": "HIGH_MEM"}}))
+        ws_agy = self.tmp_path / "ws_agy"
+        ws_agy.mkdir(parents=True, exist_ok=True)
+        self.assertEqual(
+            run_packaged(cmds_agy["PreToolUse"], {"toolCall": {"name": "run_command", "args": {"CommandLine": "pwd"}}}, self.env, PLUGIN_DIR),
+            {"decision": "allow"},
+        )
+        agy_deny = run_packaged(
+            cmds_agy["PreToolUse"],
+            {"toolCall": {"name": "run_command", "args": {"CommandLine": "colab usage"}}},
+            self.env,
+            PLUGIN_DIR,
+        )
+        self.assertEqual(agy_deny.get("decision"), "deny")
+        self.assertIn("colab_status", agy_deny.get("reason", ""))
+        self.assertEqual(
+            run_packaged(
+                cmds_agy["PreToolUse"],
+                {
+                    "conversationId": "conv-agy-pkg",
+                    "workspacePaths": [str(ws_agy)],
+                    "toolCall": {
+                        "name": "call_mcp_tool",
+                        "args": {"ServerName": '"colab-pilot_pilot"', "ToolName": '"colab_allocate_cascade"', "Arguments": json.dumps({"session": "agy-vm"})},
+                    },
+                },
+                self.env,
+                PLUGIN_DIR,
+            ),
+            {"decision": "allow"},
+        )
+        agy_ss = run_packaged(
+            cmds_agy["SessionStart"],
+            {"conversationId": "conv-agy-pkg2", "workspacePaths": [str(ws_agy)], "lastUserInput": "continue"},
+            self.env,
+            PLUGIN_DIR,
+        )
+        self.assertIn("injectSteps", agy_ss)
+        self.assertEqual(
+            run_packaged(
+                cmds_agy["Stop"],
+                {"conversationId": "conv-agy-pkg", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+                self.env,
+                PLUGIN_DIR,
+            ).get("decision"),
+            "continue",
+        )
+        self.assertEqual(
+            run_packaged(
+                cmds_agy["Stop"],
+                {"conversationId": "conv-agy-unrelated", "terminationReason": "NO_TOOL_CALL", "fullyIdle": True, "continuationActive": False},
+                self.env,
+                PLUGIN_DIR,
+            ),
+            {"decision": "stop"},
+        )
+
+        # 3. main() exception fallback for claude, codex, and antigravity
+        hooks_mod = _load_module("colab_hooks_fallback_test", SCRIPTS_DIR / "colab_hooks.py")
+        with mock.patch.object(hooks_mod, "handle_pre_tool_use", side_effect=RuntimeError("boom")), mock.patch.object(
+            hooks_mod, "handle_stop", side_effect=RuntimeError("boom")
+        ):
+            for argv, expected in (
+                (["colab_hooks.py", "pre-tool-use", "--client", "codex"], {}),
+                (["colab_hooks.py", "stop", "--client", "codex"], {}),
+                (["colab_hooks.py", "pre-tool-use", "--client", "claude"], {}),
+                (["colab_hooks.py", "stop", "--client", "claude"], {}),
+                (["colab_hooks.py", "pre-tool-use", "--client", "antigravity"], {"decision": "allow"}),
+                (["colab_hooks.py", "stop", "--client", "antigravity"], {"decision": "stop"}),
+            ):
+                buf = io.StringIO()
+                with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", io.StringIO("{}")), contextlib.redirect_stdout(buf):
+                    rc = hooks_mod.main()
+                self.assertEqual(rc, 0)
+                self.assertEqual(json.loads(buf.getvalue()), expected, f"argv={argv!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
