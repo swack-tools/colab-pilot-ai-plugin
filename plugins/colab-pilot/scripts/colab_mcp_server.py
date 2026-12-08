@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.6.0"
+SERVER_VERSION = "1.6.1"
 APP_URI = "ui://colab-pilot/dashboard.html"
 VALID_TIERS = {
     "H100-highmem",
