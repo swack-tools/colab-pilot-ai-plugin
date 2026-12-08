@@ -4,7 +4,7 @@ import {
   applyHostStyleVariables,
 } from './mcp-app-client.js';
 
-const app = new App({ name: 'Colab Pilot', version: '1.6.0' }, {});
+const app = new App({ name: 'Colab Pilot', version: '1.6.1' }, {});
 let currentState = null;
 let activeMutation = '';
 let autoRefreshInFlight = false;

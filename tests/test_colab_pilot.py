@@ -564,7 +564,7 @@ class ColabPilotTests(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual((d1 / "SHA256SUMS").read_text(), (d2 / "SHA256SUMS").read_text())
         self.assertLess((PLUGIN_DIR / "assets" / "dashboard.html").stat().st_size, 256 * 1024)
-        for zname in ("colab-pilot-1.6.0.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
+        for zname in ("colab-pilot-1.6.1.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
             with zipfile.ZipFile(d1 / zname) as zf:
                 self.assertIn(".mcp.json", zf.namelist(), f".mcp.json missing in {zname}")
                 if zname == "colab-pilot-codex.zip":
@@ -1034,7 +1034,7 @@ elif cmd == "sessions":
             )
             self.assertEqual(res.returncode, 0, f"{mode}: {res.stderr}")
             by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.6.0")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.6.1")
             tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
             self.assertEqual(len(tool_names), 17)
             self.assertIn("colab_dashboard", tool_names)
