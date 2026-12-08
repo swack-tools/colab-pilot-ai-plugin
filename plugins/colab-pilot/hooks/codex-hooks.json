@@ -1,0 +1,38 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'R=\"${CLAUDE_PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\"${PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\".\"; exec python3 -B \"$R/scripts/colab_hooks.py\" session-start --client codex'",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|Bash|mcp__.*colab.*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'R=\"${CLAUDE_PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\"${PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\".\"; exec python3 -B \"$R/scripts/colab_hooks.py\" pre-tool-use --client codex'",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "sh -c 'R=\"${CLAUDE_PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\"${PLUGIN_ROOT}\"; [ -n \"$R\" ] || R=\".\"; exec python3 -B \"$R/scripts/colab_hooks.py\" stop --client codex'",
+            "timeout": 8
+          }
+        ]
+      }
+    ]
+  }
+}

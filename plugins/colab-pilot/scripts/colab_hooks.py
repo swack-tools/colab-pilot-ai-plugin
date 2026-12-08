@@ -810,8 +810,56 @@ def handle_stop(payload: dict) -> dict:
     return {"decision": "stop"}
 
 
+def _parse_cli_args(argv: list[str]) -> tuple[str, str]:
+    """Parse the hook event positional argument and optional --client flag."""
+    event = ""
+    client = ""
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--client" and i + 1 < len(argv):
+            client = argv[i + 1].strip().lower()
+            i += 2
+            continue
+        if arg.startswith("--client="):
+            client = arg.split("=", 1)[1].strip().lower()
+            i += 1
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        if not event:
+            event = arg.strip()
+        i += 1
+    return event, client
+
+
+def _format_output(event: str, out: dict, client: str) -> dict:
+    """Adapt hook response payloads to the target client wire schema."""
+    if client != "codex":
+        return out
+    if event == "pre-tool-use":
+        if out.get("decision") == "deny":
+            return {
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "permissionDecision": "deny",
+                    "permissionDecisionReason": str(out.get("reason") or ""),
+                }
+            }
+        return {}
+    if event == "stop":
+        if out.get("decision") == "continue":
+            return {
+                "decision": "block",
+                "reason": str(out.get("reason") or ""),
+            }
+        return {}
+    return out
+
+
 def main() -> int:
-    event = sys.argv[1] if len(sys.argv) > 1 else ""
+    event, client = _parse_cli_args(sys.argv[1:])
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
@@ -830,6 +878,7 @@ def main() -> int:
     except Exception:
         out = {"decision": "allow"} if event == "pre-tool-use" else {}
 
+    out = _format_output(event, out, client)
     print(json.dumps(out))
     return 0
 
