@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -91,6 +93,27 @@ scripts = sorted((PLUGIN / "scripts").glob("*.py"))
 check(len(scripts) == 5, f"expected 5 scripts, found {len(scripts)}")
 for sc in scripts:
     check((sc.stat().st_mode & 0o111) != 0, f"{sc.relative_to(ROOT)}: must be executable (0755)")
+
+sidecar_dir = PLUGIN / "sidecars" / "colab_notebook"
+sidecar_json = load_json(sidecar_dir / "sidecar.json")
+check(sidecar_json.get("has_web_ui") is True, "sidecars/colab_notebook/sidecar.json: has_web_ui must be True")
+check(sidecar_json.get("command") == "node", "sidecars/colab_notebook/sidecar.json: command must be 'node'")
+check(sidecar_json.get("args") == ["main.mjs"], "sidecars/colab_notebook/sidecar.json: args must be ['main.mjs']")
+views = (sidecar_json.get("ui_config") or {}).get("views") or []
+check(
+    any(isinstance(v, dict) and v.get("entrypoint") == "SIDECAR_UI_ENTRYPOINT_AUX_PANE" for v in views),
+    "sidecars/colab_notebook/sidecar.json: missing SIDECAR_UI_ENTRYPOINT_AUX_PANE view",
+)
+for fname in ("main.mjs", "notebook_store.mjs", "index.html", "styles.css", "app.js"):
+    check((sidecar_dir / fname).is_file(), f"sidecars/colab_notebook/{fname} missing")
+
+node_bin = shutil.which("node")
+if node_bin:
+    for js_file in ("main.mjs", "notebook_store.mjs", "app.js"):
+        fp = sidecar_dir / js_file
+        if fp.is_file():
+            res = subprocess.run([node_bin, "--check", str(fp)], capture_output=True, text=True)
+            check(res.returncode == 0, f"node --check failed for {js_file}: {res.stderr.strip()}")
 
 for p in PLUGIN.rglob("*"):
     rel = p.relative_to(PLUGIN)

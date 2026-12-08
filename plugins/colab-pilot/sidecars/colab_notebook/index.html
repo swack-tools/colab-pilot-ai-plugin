@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; frame-src 'none'; child-src 'none'; connect-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'">
+  <title>Colab Notebook</title>
+  <script src="/preload.js"></script>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <!-- Loading skeleton -->
+  <div id="loading" class="loading" data-testid="colab-loading" aria-live="polite" aria-busy="true">
+    <div class="skel-header">
+      <span class="skel skel-line" style="width: 48%; height: 14px"></span>
+      <span class="skel skel-line" style="width: 30%"></span>
+    </div>
+    <div class="skel-tabs">
+      <span class="skel skel-tab"></span>
+      <span class="skel skel-tab"></span>
+      <span class="skel skel-tab"></span>
+      <span class="skel skel-tab"></span>
+    </div>
+    <div class="skel-cells" aria-hidden="true">
+      <div class="skel-card"><span class="skel skel-line" style="width: 24%"></span><span class="skel skel-line" style="width: 86%"></span><span class="skel skel-line" style="width: 60%"></span></div>
+      <div class="skel-card"><span class="skel skel-line" style="width: 18%"></span><span class="skel skel-line" style="width: 78%"></span></div>
+      <div class="skel-card"><span class="skel skel-line" style="width: 28%"></span><span class="skel skel-line" style="width: 90%"></span><span class="skel skel-line" style="width: 52%"></span></div>
+    </div>
+    <p class="loading-caption">Looking for this conversation’s Colab notebook…</p>
+  </div>
+
+  <!-- Main Shell -->
+  <div id="shell" class="shell hidden" data-testid="colab-shell">
+    <header class="header">
+      <div class="header-row">
+        <div class="session-select-wrap">
+          <span id="kernel-dot" class="status-dot offline" title="Kernel status" aria-hidden="true"></span>
+          <select id="session-select" class="session-select" aria-label="Select Colab session" data-testid="colab-session-select"></select>
+          <span id="hw-badge" class="badge hw-badge hidden"></span>
+          <span id="kernel-badge" class="badge kernel-badge">Offline</span>
+        </div>
+        <div class="header-actions">
+          <button id="btn-interrupt" type="button" class="ghost-btn sm hidden" title="Interrupt active kernel execution" data-testid="colab-interrupt">Interrupt</button>
+          <button id="btn-restart" type="button" class="ghost-btn sm hidden" title="Restart Python kernel" data-testid="colab-restart">Restart</button>
+          <button id="btn-open-colab" type="button" class="ghost-btn sm hidden" title="Open in Colab Web UI" data-testid="colab-open-web">Colab Web</button>
+          <button id="btn-open-ipynb" type="button" class="ghost-btn sm hidden" title="Open .ipynb file in Antigravity" data-testid="colab-open-ipynb">Open .ipynb</button>
+        </div>
+      </div>
+
+      <div id="telem-strip" class="telem-strip hidden" data-testid="colab-telem"></div>
+
+      <nav class="tabs" role="tablist" aria-label="Colab notebook views" data-testid="colab-tabs">
+        <button type="button" role="tab" id="tabbtn-notebook" aria-controls="tab-notebook" aria-selected="true" data-tab="notebook" class="tab active" data-testid="colab-tab-notebook">Notebook<span id="tab-count-notebook" class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-jobs" aria-controls="tab-jobs" aria-selected="false" tabindex="-1" data-tab="jobs" class="tab" data-testid="colab-tab-jobs">Jobs<span id="tab-count-jobs" class="tab-count"></span></button>
+        <button type="button" role="tab" id="tabbtn-files" aria-controls="tab-files" aria-selected="false" tabindex="-1" data-tab="files" class="tab" data-testid="colab-tab-files">Files</button>
+        <button type="button" role="tab" id="tabbtn-fleet" aria-controls="tab-fleet" aria-selected="false" tabindex="-1" data-tab="fleet" class="tab" data-testid="colab-tab-fleet">Fleet<span id="tab-count-fleet" class="tab-count"></span></button>
+      </nav>
+    </header>
+
+    <main class="main">
+      <!-- Notebook Tab -->
+      <section id="tab-notebook" class="tab-body active" role="tabpanel" aria-labelledby="tabbtn-notebook">
+        <div class="nb-toolbar">
+          <div class="nb-source-group">
+            <select id="nb-source-select" class="select-sm" aria-label="Notebook source" title="Switch between live session notebook and /content/*.ipynb files" data-testid="colab-nb-source"></select>
+            <button id="nb-back-live" type="button" class="ghost-btn sm hidden" title="Return to session notebook">Back to session</button>
+          </div>
+          <div class="nb-controls">
+            <label class="switch" title="Keep newest cell in view">
+              <input type="checkbox" id="chk-follow" checked><span class="switch-track" aria-hidden="true"></span><span>Follow</span>
+            </label>
+            <label class="switch" title="Show internal keepalive & launcher cells">
+              <input type="checkbox" id="chk-internal"><span class="switch-track" aria-hidden="true"></span><span>Internal</span>
+            </label>
+            <button id="btn-sync" type="button" class="ghost-btn sm" title="Sync notebook to /content on VM" data-testid="colab-sync">Sync</button>
+            <button id="btn-export" type="button" class="ghost-btn sm" title="Download .ipynb file" data-testid="colab-export">Export .ipynb</button>
+          </div>
+        </div>
+
+        <div id="nb-notice" class="notice hidden"></div>
+        <div id="cells" class="cells" data-testid="colab-cells"></div>
+
+        <div id="composer" class="composer" data-testid="colab-composer">
+          <div class="composer-bar">
+            <div class="segmented" role="group" aria-label="New cell type">
+              <button type="button" id="comp-mode-code" data-mode="code" class="seg-btn on" aria-pressed="true">+ Code</button>
+              <button type="button" id="comp-mode-md" data-mode="markdown" class="seg-btn" aria-pressed="false">+ Markdown</button>
+            </div>
+            <span id="composer-hint" class="composer-hint">Shift+Enter to run on live IPython kernel</span>
+            <span class="spacer"></span>
+            <button id="btn-run-cell" type="button" class="primary-btn sm" data-testid="colab-run-btn">Run</button>
+          </div>
+          <textarea id="composer-input" class="composer-input" rows="3" placeholder="print('Hello from Colab IPython!')" aria-label="Notebook cell editor" spellcheck="false" data-testid="colab-composer-input"></textarea>
+        </div>
+      </section>
+
+      <!-- Jobs Tab -->
+      <section id="tab-jobs" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-jobs">
+        <div id="jobs-list" class="panel-list" data-testid="colab-jobs-list"></div>
+      </section>
+
+      <!-- Files Tab -->
+      <section id="tab-files" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-files">
+        <div class="files-bar">
+          <div id="files-crumbs" class="files-crumbs"></div>
+          <span class="spacer"></span>
+          <button id="files-refresh" type="button" class="ghost-btn sm">Refresh</button>
+        </div>
+        <div id="files-body" class="files-body" data-testid="colab-files-body"></div>
+      </section>
+
+      <!-- Fleet Tab -->
+      <section id="tab-fleet" class="tab-body" role="tabpanel" aria-labelledby="tabbtn-fleet">
+        <div id="fleet-body" class="panel-list" data-testid="colab-fleet-body"></div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Empty State -->
+  <section id="empty" class="empty hidden" data-testid="colab-empty-state" aria-labelledby="empty-title">
+    <div class="empty-card">
+      <svg class="empty-icon" width="52" height="52" viewBox="0 0 64 64" aria-hidden="true">
+        <rect x="10" y="10" width="44" height="44" rx="8" fill="none" stroke="currentColor" stroke-width="2"/>
+        <line x1="18" y1="22" x2="46" y2="22" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <line x1="18" y1="32" x2="38" y2="32" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+        <line x1="18" y1="42" x2="42" y2="42" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
+      </svg>
+      <h2 id="empty-title" class="empty-title" data-testid="colab-empty-title">No Colab session in this conversation</h2>
+      <p class="empty-body">Allocate a GPU or CPU runtime in chat (e.g. via <code>/colab-train</code> or <code>colab_allocate_cascade</code>) and its live IPython notebook will appear here automatically.</p>
+      <p class="empty-hint"><span class="live-dot" aria-hidden="true"></span>Watching for a Colab session</p>
+      <div id="empty-picker" class="empty-picker hidden"></div>
+    </div>
+  </section>
+
+  <!-- Image Zoom Modal -->
+  <div id="img-modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Output image preview">
+    <div class="modal-card">
+      <div class="modal-head">
+        <span class="modal-title">Cell Output Image</span>
+        <button id="img-modal-close" type="button" class="ghost-btn sm" aria-label="Close">Close</button>
+      </div>
+      <div class="modal-body">
+        <img id="img-modal-pic" alt="Notebook output">
+      </div>
+    </div>
+  </div>
+
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+</body>
+</html>
