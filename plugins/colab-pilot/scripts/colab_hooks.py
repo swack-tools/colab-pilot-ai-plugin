@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Iterable
 
 VALID_GPU_TIERS = {"T4", "L4", "G4", "A100", "H100", "V5E1", "V6E1"}
+VALID_CLIENTS = {"antigravity", "claude", "codex", "claude-codex"}
 TTY_SUBCOMMANDS = {"drivemount", "auth", "pay"}
 MAX_DIRECT_UPLOAD_BYTES = 30 * 1024 * 1024
 RCLONE_INTERCEPT_SUBCMDS = {"copy", "copyto", "sync", "ls", "lsf", "lsl", "lsjson", "mkdir"}
@@ -111,7 +112,13 @@ def _write_json_atomic(path: Path, obj: object) -> None:
 
 
 def _extract_conv_id(payload: dict) -> str:
-    return str(payload.get("conversationId") or payload.get("session_id") or "").strip()
+    for key in ("conversationId", "conversation_id", "session_id", "sessionId", "thread_id"):
+        val = payload.get(key)
+        if val is not None:
+            s = str(val).strip()
+            if s:
+                return s
+    return ""
 
 
 def _extract_workspaces(payload: dict) -> list[str]:
@@ -717,14 +724,14 @@ def handle_pre_tool_use(payload: dict) -> dict:
         cmd = str((tool_call.get("args") or {}).get("CommandLine") or "")
     else:
         tool_name = str(payload.get("tool_name") or "")
+        tool_input = _parse_json_obj(payload.get("tool_input"))
         if tool_name.startswith("mcp__") and "colab_" in tool_name:
             tname = tool_name.rsplit("__", 1)[-1]
-            targs = payload.get("tool_input") if isinstance(payload.get("tool_input"), dict) else {}
-            _record_colab_tool_ownership(conv_id, workspaces, tname, targs)
+            _record_colab_tool_ownership(conv_id, workspaces, tname, tool_input)
             return {"decision": "allow"}
         if tool_name != "Bash":
             return {"decision": "allow"}
-        cmd = str((payload.get("tool_input") or {}).get("command") or "")
+        cmd = str(tool_input.get("command") or "")
 
     if "colab" not in cmd and "rclone" not in cmd:
         return {"decision": "allow"}
@@ -756,7 +763,12 @@ def handle_pre_tool_use(payload: dict) -> dict:
 def handle_stop(payload: dict) -> dict:
     if payload.get("terminationReason") and payload.get("terminationReason") != "NO_TOOL_CALL":
         return {"decision": "stop"}
-    if not payload.get("fullyIdle", True) or payload.get("continuationActive", False) or payload.get("stop_hook_active", False):
+    if (
+        not payload.get("fullyIdle", True)
+        or payload.get("continuationActive", False)
+        or payload.get("stop_hook_active", False)
+        or payload.get("stopHookActive", False)
+    ):
         return {"decision": "stop"}
 
     sessions = _read_json(_sessions_file(), {})
@@ -813,16 +825,20 @@ def handle_stop(payload: dict) -> dict:
 def _parse_cli_args(argv: list[str]) -> tuple[str, str]:
     """Parse the hook event positional argument and optional --client flag."""
     event = ""
-    client = ""
+    client = "antigravity"
     i = 0
     while i < len(argv):
         arg = argv[i]
         if arg == "--client" and i + 1 < len(argv):
-            client = argv[i + 1].strip().lower()
+            cand = argv[i + 1].strip().lower()
+            if cand in VALID_CLIENTS:
+                client = cand
             i += 2
             continue
         if arg.startswith("--client="):
-            client = arg.split("=", 1)[1].strip().lower()
+            cand = arg.split("=", 1)[1].strip().lower()
+            if cand in VALID_CLIENTS:
+                client = cand
             i += 1
             continue
         if arg.startswith("-"):
@@ -836,26 +852,46 @@ def _parse_cli_args(argv: list[str]) -> tuple[str, str]:
 
 def _format_output(event: str, out: dict, client: str) -> dict:
     """Adapt hook response payloads to the target client wire schema."""
-    if client != "codex":
+    if client == "antigravity":
         return out
+    if not isinstance(out, dict):
+        out = {}
+
+    if event == "session-start":
+        inject_steps = out.get("injectSteps")
+        msg = ""
+        if isinstance(inject_steps, list) and inject_steps:
+            first = inject_steps[0]
+            if isinstance(first, dict):
+                sys_msg = first.get("systemMessage")
+                if isinstance(sys_msg, dict):
+                    msg = str(sys_msg.get("systemMessage") or "").strip()
+        if msg:
+            return {"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": msg}}
+        return {}
+
     if event == "pre-tool-use":
         if out.get("decision") == "deny":
+            reason = str(out.get("reason") or "Blocked by Colab Pilot policy.").strip() or "Blocked by Colab Pilot policy."
             return {
                 "hookSpecificOutput": {
                     "hookEventName": "PreToolUse",
                     "permissionDecision": "deny",
-                    "permissionDecisionReason": str(out.get("reason") or ""),
+                    "permissionDecisionReason": reason,
                 }
             }
         return {}
+
     if event == "stop":
         if out.get("decision") == "continue":
-            return {
-                "decision": "block",
-                "reason": str(out.get("reason") or ""),
-            }
+            reason = (
+                str(out.get("reason") or "Active Colab session requires cleanup or keep-warm lease.").strip()
+                or "Active Colab session requires cleanup or keep-warm lease."
+            )
+            return {"decision": "block", "reason": reason}
         return {}
-    return out
+
+    return {}
 
 
 def main() -> int:
@@ -863,6 +899,8 @@ def main() -> int:
     try:
         raw = sys.stdin.read()
         payload = json.loads(raw) if raw.strip() else {}
+        if not isinstance(payload, dict):
+            payload = {}
     except Exception:
         payload = {}
 
@@ -876,7 +914,12 @@ def main() -> int:
         else:
             out = {}
     except Exception:
-        out = {"decision": "allow"} if event == "pre-tool-use" else {}
+        if event == "pre-tool-use":
+            out = {"decision": "allow"}
+        elif event == "stop":
+            out = {"decision": "stop"}
+        else:
+            out = {}
 
     out = _format_output(event, out, client)
     print(json.dumps(out))

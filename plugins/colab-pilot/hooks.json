@@ -3,7 +3,7 @@
     "SessionStart": [
       {
         "type": "command",
-        "command": "python3 -B ./scripts/colab_hooks.py session-start",
+        "command": "python3 -B ./scripts/colab_hooks.py session-start --client antigravity",
         "timeout": 8
       }
     ],
@@ -13,7 +13,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 -B ./scripts/colab_hooks.py pre-tool-use",
+            "command": "python3 -B ./scripts/colab_hooks.py pre-tool-use --client antigravity",
             "timeout": 5
           }
         ]
@@ -22,7 +22,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 -B ./scripts/colab_hooks.py stop",
+        "command": "python3 -B ./scripts/colab_hooks.py stop --client antigravity",
         "timeout": 8
       }
     ]
