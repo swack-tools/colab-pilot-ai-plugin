@@ -20,8 +20,8 @@ FORBIDDEN_PARTS = {"__pycache__", ".DS_Store", ".data", ".env", "node_modules"}
 
 CLIENT_EXCLUDES = {
     "antigravity": {".antigravity-plugin", ".claude-plugin", ".codex-plugin"},
-    "claude": {".antigravity-plugin", ".codex-plugin", "mcp_config.json", "hooks.json", "agents", "rules"},
-    "codex": {".antigravity-plugin", ".claude-plugin", "mcp_config.json", "hooks.json", "agents", "rules"},
+    "claude": {".antigravity-plugin", ".codex-plugin", "mcp_config.json", "hooks.json", "agents", "rules", "sidecars"},
+    "codex": {".antigravity-plugin", ".claude-plugin", "mcp_config.json", "hooks.json", "agents", "rules", "sidecars"},
 }
 
 

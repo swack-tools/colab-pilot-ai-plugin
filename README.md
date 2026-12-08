@@ -9,7 +9,7 @@ Zero-waste Google Colab orchestration for Antigravity, Claude Code, and Codex: G
 From a GitHub release archive:
 
 ```sh
-gh release download v1.5.1 --repo swack-tools/colab-pilot-ai-plugin --pattern 'colab-pilot-*.zip' --dir /tmp/colab-pilot-release
+gh release download v1.6.0 --repo swack-tools/colab-pilot-ai-plugin --pattern 'colab-pilot-*.zip' --dir /tmp/colab-pilot-release
 unzip -q /tmp/colab-pilot-release/colab-pilot-*.zip -d /tmp/colab-pilot-release/colab-pilot
 agy plugin install /tmp/colab-pilot-release/colab-pilot
 agy plugin enable colab-pilot
@@ -36,6 +36,7 @@ agy plugin install ./plugins/colab-pilot
 ## Components
 
 - **MCP Server (`pilot`)** — 17 tools (`colab_dashboard`, `colab_status`, `colab_allocate_cascade`, `colab_mount_rclone`, `colab_smart_transfer`, `colab_fs`, `colab_bootstrap`, `colab_launch_detached`, `colab_poll_job`, `colab_exec`, `colab_watch`, `colab_shard_run`, `colab_session_control`, `colab_reset_vram`, `colab_keep_warm`, `colab_stop_all`, `colab_wakeup_alarm`) + `ui://colab-pilot/dashboard.html` MCP App UI.
+- **Sidecar Panel (`colab_notebook`)** — Live IPython notebook viewer and interactive kernel runner in Antigravity's auxiliary pane.
 - **Custom Agent (`colab-operator`)** — Autonomous Colab SRE executing the 6-phase zero-waste protocol.
 - **Lifecycle Hooks (`hooks.json`)** — `SessionStart`, `PreToolUse` (blocks TTY hangs, invalid `--gpu` tiers, and `>30 MiB` direct `colab upload`), and `Stop` (prevents orphaned CU burn).
 - **Skills / Slash Commands** — `/colab-pilot`, `/colab-train`, `/colab-shard-cpu`, `/colab-watch`.

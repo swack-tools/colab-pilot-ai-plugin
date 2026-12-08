@@ -9,6 +9,7 @@
   - Call `colab_reset_vram` to clear `sys.last_traceback` and IPython `Out` references before retrying after a CUDA OOM or cell exception.
   - On short runs, guard EMA decay with warmup (`decay = min(0.9995, (1 + step) / (10 + step))`).
 - **Zero-orphan guarantee**: Confirm `Active assignments: 0` (`0.00/hr`) via `colab_stop_all` or `colab_status` before finishing unless the session holds an explicit `colab_keep_warm` lease.
+- **Live Session Notebook & Sidecar**: Every allocated Colab session maintains an nbformat v4.5 `.ipynb` notebook (`${PLUGIN_DATA}/notebooks/<session>.ipynb`, synced to `/content/<session>.ipynb`) visualized interactively in the **Colab Notebook** sidecar panel (`sidecar://colab-pilot/colab_notebook/`).
 
 ## MCP Parameter Cheat Sheet (Strict Schema — Unknown Keys Fail Loudly)
 

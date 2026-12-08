@@ -32,7 +32,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-SERVER_VERSION = "1.5.1"
+SERVER_VERSION = "1.6.0"
 APP_URI = "ui://colab-pilot/dashboard.html"
 VALID_TIERS = {
     "H100-highmem",
@@ -108,6 +108,279 @@ def _write_json(path: Path, data: Any) -> None:
             except OSError:
                 pass
             raise
+
+
+_NOTEBOOK_LOCK = threading.Lock()
+
+
+def _safe_session_filename(session: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", str(session or "").strip()).strip("._")
+    return cleaned or "session"
+
+
+def _notebook_local_path(data_dir: Path, session: str) -> Path:
+    return data_dir / "notebooks" / f"{_safe_session_filename(session)}.ipynb"
+
+
+def _nb_source_lines(text: str) -> list[str]:
+    if not text:
+        return []
+    return text.splitlines(keepends=True)
+
+
+def _truncate_nb_text(text: str, limit: int = 128 * 1024) -> str:
+    if len(text) <= limit:
+        return text
+    head = limit // 2
+    tail = limit - head
+    omitted = len(text) - limit
+    return f"{text[:head]}\n... [truncated {omitted} chars] ...\n{text[-tail:]}"
+
+
+def _rest_sync_notebook(data_dir: Path, session: str, nb: dict[str, Any], timeout: float = 4.0) -> bool:
+    """Best-effort REST upload of the session notebook to `/content/<safe_session>.ipynb`."""
+    try:
+        safe = _safe_session_filename(session)
+        rel_path = f"content/{safe}.ipynb"
+        payload = {
+            "name": f"{safe}.ipynb",
+            "path": rel_path,
+            "type": "notebook",
+            "format": "json",
+            "content": nb,
+        }
+        res = _rest_contents_request(
+            data_dir,
+            session,
+            rel_path,
+            method="PUT",
+            body=payload,
+            timeout=timeout,
+        )
+        return res is not None
+    except Exception:
+        return False
+
+
+def _now_iso_utc() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _init_session_notebook(
+    data_dir: Path,
+    session: str,
+    *,
+    endpoint: str = "",
+    accelerator: str = "",
+    machine_shape: str = "",
+    assigned_tier: str = "",
+    hardware: dict[str, Any] | None = None,
+    sync_remote: bool = True,
+) -> Path:
+    """Create or refresh a valid nbformat v4.5 `.ipynb` file for a Colab session."""
+    safe = _safe_session_filename(session)
+    nb_path = _notebook_local_path(data_dir, session)
+    now_iso = _now_iso_utc()
+    remote_path = f"/content/{safe}.ipynb"
+    hw = dict(hardware) if isinstance(hardware, dict) else {}
+
+    with _NOTEBOOK_LOCK:
+        existing = _read_json(nb_path, None)
+        if not isinstance(existing, dict) or not isinstance(existing.get("cells"), list):
+            existing = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {
+                    "kernelspec": {
+                        "display_name": "Python 3 (Google Colab)",
+                        "language": "python",
+                        "name": "python3",
+                    },
+                    "language_info": {"name": "python", "version": "3"},
+                    "colab_pilot": {
+                        "session": session,
+                        "created_at": now_iso,
+                    },
+                },
+                "cells": [],
+            }
+
+        meta = existing.setdefault("metadata", {})
+        meta.setdefault(
+            "kernelspec",
+            {"display_name": "Python 3 (Google Colab)", "language": "python", "name": "python3"},
+        )
+        meta.setdefault("language_info", {"name": "python", "version": "3"})
+        cp = meta.setdefault("colab_pilot", {})
+        cp["session"] = session
+        cp.setdefault("created_at", now_iso)
+        cp["updated_at"] = now_iso
+        cp["remote_path"] = remote_path
+        if endpoint:
+            cp["endpoint"] = endpoint
+            cp["web_url"] = _colab_web_url(endpoint)
+        if accelerator:
+            cp["accelerator"] = accelerator
+        if machine_shape:
+            cp["machine_shape"] = machine_shape
+        if assigned_tier:
+            cp["assigned_tier"] = assigned_tier
+        if hw:
+            cp["hardware"] = hw
+
+        if not existing["cells"]:
+            bullets = [f"# Colab Session: `{session}`\n", "\n"]
+            if assigned_tier or accelerator:
+                bullets.append(
+                    f"- **Hardware:** `{assigned_tier or accelerator}`"
+                    + (f" ({machine_shape})" if machine_shape else "")
+                    + "\n"
+                )
+            if hw.get("gpu_name"):
+                bullets.append(
+                    f"- **GPU:** `{hw['gpu_name']}` ({hw.get('vram_gb', '?')} GB VRAM, "
+                    f"BF16={'yes' if hw.get('bf16_supported') else 'no'})\n"
+                )
+            if hw.get("sys_ram_gb") or hw.get("cpu_count"):
+                bullets.append(
+                    f"- **Host:** {hw.get('cpu_count', '?')} CPUs, {hw.get('sys_ram_gb', '?')} GB RAM"
+                    + (f", NVENC={'yes' if hw.get('hevc_nvenc') else 'no'}" if "hevc_nvenc" in hw else "")
+                    + "\n"
+                )
+            if endpoint:
+                bullets.append(f"- **Endpoint:** `{endpoint}`\n")
+            bullets.append(f"- **Remote Notebook:** `{remote_path}`\n")
+            existing["cells"].append(
+                {
+                    "id": uuid.uuid4().hex[:12],
+                    "cell_type": "markdown",
+                    "metadata": {"colab_pilot": {"kind": "session_header", "timestamp": now_iso}},
+                    "source": bullets,
+                }
+            )
+            if hw:
+                probe_src = (
+                    "# Hardware probe captured on session allocation\n"
+                    f"hardware = {json.dumps(hw, indent=2)}\n"
+                    "print(hardware)\n"
+                )
+                existing["cells"].append(
+                    {
+                        "id": uuid.uuid4().hex[:12],
+                        "cell_type": "code",
+                        "execution_count": 1,
+                        "metadata": {"colab_pilot": {"kind": "hardware_probe", "timestamp": now_iso}},
+                        "source": _nb_source_lines(probe_src),
+                        "outputs": [
+                            {
+                                "output_type": "stream",
+                                "name": "stdout",
+                                "text": _nb_source_lines(json.dumps(hw, indent=2) + "\n"),
+                            }
+                        ],
+                    }
+                )
+
+        _write_json(nb_path, existing)
+        nb_copy = json.loads(json.dumps(existing))
+
+    if sync_remote:
+        _rest_sync_notebook(data_dir, session, nb_copy)
+    return nb_path
+
+
+def _record_notebook_cell(
+    data_dir: Path,
+    session: str,
+    *,
+    cell_type: str = "code",
+    source: str,
+    outputs: list[dict[str, Any]] | None = None,
+    meta: dict[str, Any] | None = None,
+    execution_count: int | None = None,
+    upsert_job_id: str | None = None,
+    sync_remote: bool = True,
+) -> Path:
+    """Append or upsert a cell in the session's nbformat v4.5 `.ipynb` file."""
+    nb_path = _notebook_local_path(data_dir, session)
+    if not nb_path.is_file():
+        local_sessions = _read_json(_sessions_file(), {})
+        s_rec = local_sessions.get(session) if isinstance(local_sessions, dict) else {}
+        if not isinstance(s_rec, dict):
+            s_rec = {}
+        _init_session_notebook(
+            data_dir,
+            session,
+            endpoint=str(s_rec.get("endpoint") or ""),
+            accelerator=str(s_rec.get("accelerator") or ""),
+            machine_shape=str(s_rec.get("machine_shape") or ""),
+            sync_remote=False,
+        )
+
+    now_iso = _now_iso_utc()
+    cell_meta = dict(meta) if isinstance(meta, dict) else {}
+    cell_meta.setdefault("timestamp", now_iso)
+
+    with _NOTEBOOK_LOCK:
+        nb = _read_json(nb_path, None)
+        if not isinstance(nb, dict) or not isinstance(nb.get("cells"), list):
+            nb = {
+                "nbformat": 4,
+                "nbformat_minor": 5,
+                "metadata": {
+                    "kernelspec": {
+                        "display_name": "Python 3 (Google Colab)",
+                        "language": "python",
+                        "name": "python3",
+                    },
+                    "language_info": {"name": "python", "version": "3"},
+                    "colab_pilot": {"session": session, "created_at": now_iso},
+                },
+                "cells": [],
+            }
+
+        nb.setdefault("metadata", {}).setdefault("colab_pilot", {})["updated_at"] = now_iso
+        cells = nb["cells"]
+
+        updated = False
+        if upsert_job_id:
+            for c in cells:
+                if not isinstance(c, dict):
+                    continue
+                cp_m = c.get("metadata", {}).get("colab_pilot", {})
+                if isinstance(cp_m, dict) and cp_m.get("job_id") == upsert_job_id:
+                    cp_m.update(cell_meta)
+                    if outputs is not None and c.get("cell_type") == "code":
+                        c["outputs"] = outputs
+                    updated = True
+                    break
+
+        if not updated:
+            next_exec = execution_count
+            if cell_type == "code" and next_exec is None:
+                max_ec = 0
+                for c in cells:
+                    if isinstance(c, dict) and isinstance(c.get("execution_count"), int):
+                        max_ec = max(max_ec, c["execution_count"])
+                next_exec = max_ec + 1
+
+            cell_obj: dict[str, Any] = {
+                "id": uuid.uuid4().hex[:12],
+                "cell_type": cell_type,
+                "metadata": {"colab_pilot": cell_meta},
+                "source": _nb_source_lines(source),
+            }
+            if cell_type == "code":
+                cell_obj["execution_count"] = next_exec
+                cell_obj["outputs"] = outputs if outputs is not None else []
+            cells.append(cell_obj)
+
+        _write_json(nb_path, nb)
+        nb_copy = json.loads(json.dumps(nb))
+
+    if sync_remote:
+        _rest_sync_notebook(data_dir, session, nb_copy)
+    return nb_path
 
 
 def _run_colab(args: list[str], timeout: float = 120) -> subprocess.CompletedProcess[str]:
@@ -2015,6 +2288,26 @@ def _execute_cascade_worker(
             "suggested_crop": 768 if vram >= 75 else (640 if vram >= 38 else 512),
             "suggested_batch": 12 if vram >= 75 else (6 if vram >= 38 else 2),
         }
+        nb_path_str = ""
+        remote_nb_path = f"/content/{_safe_session_filename(session)}.ipynb"
+        try:
+            sess_map = _read_json(_sessions_file(), {})
+            s_rec = sess_map.get(session) if isinstance(sess_map, dict) else {}
+            if not isinstance(s_rec, dict):
+                s_rec = {}
+            nb_path = _init_session_notebook(
+                data_dir,
+                session,
+                endpoint=str(s_rec.get("endpoint") or ""),
+                accelerator=str(s_rec.get("accelerator") or base_assigned),
+                machine_shape=str(s_rec.get("machine_shape") or ("HIGH_RAM" if is_hm else "STANDARD")),
+                assigned_tier=assigned_tier,
+                hardware=probe,
+                sync_remote=True,
+            )
+            nb_path_str = str(nb_path)
+        except Exception:
+            pass
         out = {
             "job_id": alloc_id,
             "state": "completed",
@@ -2025,6 +2318,9 @@ def _execute_cascade_worker(
             "guidance": guidance,
             "elapsed_sec": round(time.monotonic() - start_t, 1),
         }
+        if nb_path_str:
+            out["notebook_path"] = nb_path_str
+            out["remote_notebook_path"] = remote_nb_path
         _save_alloc({**out, "finished_at": time.time()})
         result_box["out"] = out
     except Exception as exc:
@@ -3386,6 +3682,57 @@ def tool_colab_launch_detached(data_dir: Path, args: dict[str, Any]) -> dict[str
     _write_json(data_dir / "detached_jobs.json", jobs)
     keepalive = _ensure_keepalive_daemon(data_dir)
     job_rec["keepalive_pid"] = keepalive.get("pid")
+    try:
+        header_lines = [f"# Detached job: {job_id} ({script_name})"]
+        if cwd:
+            header_lines.append(f"# cwd: {cwd}")
+        if extra_env:
+            header_lines.append(f"# env keys: {', '.join(sorted(extra_env))}")
+        if drive_sync_dest:
+            header_lines.append(f"# drive_sync_dest: {drive_sync_dest}")
+        if inline_script.strip():
+            body = _truncate_nb_text(inline_script.strip(), 64 * 1024)
+            if script_type == "bash" and not body.startswith("%%bash"):
+                body = "%%bash\n" + body
+        elif raw_script and not is_remote_script:
+            lp = Path(raw_script).expanduser()
+            if lp.is_file() and lp.stat().st_size <= 64 * 1024:
+                body = lp.read_text(encoding="utf-8", errors="replace").strip()
+            else:
+                body = f"# script: {raw_script}\n# args: {' '.join(script_args)}"
+        elif watch_drive:
+            body = f"# watch_drive: {json.dumps(watch_drive)}"
+        else:
+            body = f"# remote script: {remote_script}\n# args: {' '.join(script_args)}"
+        nb_src = "\n".join(header_lines) + "\n" + body + "\n"
+        nb_out = [
+            {
+                "output_type": "stream",
+                "name": "stdout",
+                "text": [f"Launched detached job {job_id} (PID {detached_pid}) on {session}\nLog: {job_rec['log_path']}\n"],
+            }
+        ]
+        _record_notebook_cell(
+            data_dir,
+            session,
+            cell_type="code",
+            source=nb_src,
+            outputs=nb_out,
+            meta={
+                "kind": "detached_job",
+                "job_id": job_id,
+                "script_name": script_name,
+                "remote_script": remote_script or None,
+                "log_path": job_rec["log_path"],
+                "state": "running",
+                "pid": detached_pid,
+                "started_at": job_rec["started_at"],
+            },
+            upsert_job_id=job_id,
+            sync_remote=True,
+        )
+    except Exception:
+        pass
     return {"content": [{"type": "text", "text": json.dumps(job_rec, indent=2)}], "structuredContent": job_rec}
 
 
@@ -3700,6 +4047,31 @@ def tool_colab_poll_job(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
             },
         )
 
+    if job_id and session:
+        try:
+            tail_txt = _truncate_nb_text("\n".join(tail) + ("\n" if tail else ""), 64 * 1024)
+            poll_outputs = [{"output_type": "stream", "name": "stdout", "text": _nb_source_lines(tail_txt)}] if tail_txt else None
+            _record_notebook_cell(
+                data_dir,
+                session,
+                cell_type="code",
+                source=f"# Detached job: {job_id}\n# log: {remote_log}\n",
+                outputs=poll_outputs,
+                meta={
+                    "kind": "detached_job",
+                    "job_id": job_id,
+                    "state": st_obj.get("state", "running"),
+                    "exit_code": st_obj.get("exit_code"),
+                    "gpu_util": st_obj.get("gpu_util"),
+                    "vram_used": st_obj.get("vram_used"),
+                    "cpu_pct": st_obj.get("cpu_pct"),
+                },
+                upsert_job_id=job_id,
+                sync_remote=False,
+            )
+        except Exception:
+            pass
+
     return {"content": [{"type": "text", "text": json.dumps(st_obj, indent=2)}], "structuredContent": st_obj}
 
 
@@ -3801,10 +4173,59 @@ def tool_colab_exec(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     }
     if out.get("exit_code", 0) != 0 and res.returncode != 0 and not out.get("stderr"):
         out["stderr"] = (res.stderr or res.stdout or "").strip()[:2000]
+    try:
+        hdr_parts: list[str] = []
+        if cwd:
+            hdr_parts.append(f"cwd: {cwd}")
+        if extra_env:
+            hdr_parts.append(f"env keys: {', '.join(sorted(extra_env))}")
+        hdr = f"# {' | '.join(hdr_parts)}\n" if hdr_parts else ""
+        if python_code.strip():
+            cell_src = hdr + _truncate_nb_text(python_code.rstrip(), 64 * 1024) + "\n"
+        elif command:
+            cell_src = f"%%bash\n{hdr}{_truncate_nb_text(command.rstrip(), 64 * 1024)}\n"
+        else:
+            cell_src = (
+                f"{hdr}# cleanup: kill_pids={kill_pids} kill_pattern={kill_pattern!r} clean_globs={clean_globs}\n"
+            )
+        nb_outputs: list[dict[str, Any]] = []
+        stdout_txt = _truncate_nb_text(str(out.get("stdout") or ""))
+        stderr_txt = _truncate_nb_text(str(out.get("stderr") or ""))
+        if stdout_txt:
+            nb_outputs.append({"output_type": "stream", "name": "stdout", "text": _nb_source_lines(stdout_txt)})
+        if stderr_txt:
+            nb_outputs.append({"output_type": "stream", "name": "stderr", "text": _nb_source_lines(stderr_txt)})
+        rc = out.get("exit_code", 0)
+        if rc not in (0, None):
+            nb_outputs.append(
+                {
+                    "output_type": "error",
+                    "ename": "ExitCodeError",
+                    "evalue": f"Process exited with code {rc}",
+                    "traceback": [f"ExitCodeError: Process exited with code {rc}"],
+                }
+            )
+        _record_notebook_cell(
+            data_dir,
+            session,
+            cell_type="code",
+            source=cell_src,
+            outputs=nb_outputs,
+            meta={
+                "kind": "exec",
+                "runner": runner_used,
+                "duration_sec": elapsed,
+                "exit_code": rc,
+                "cwd": cwd or None,
+            },
+            sync_remote=True,
+        )
+    except Exception:
+        pass
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
 
-def tool_colab_reset_vram(_data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
+def tool_colab_reset_vram(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]:
     session = str(args["session"])
     drop_globals = [str(x) for x in (args.get("drop_globals") or [])]
     code = (
@@ -3839,6 +4260,20 @@ def tool_colab_reset_vram(_data_dir: Path, args: dict[str, Any]) -> dict[str, An
         if ln.startswith("VRAM_RESET:"):
             out.update(json.loads(ln.split("VRAM_RESET:", 1)[1]))
             break
+    try:
+        before = out.get("vram_before_gb")
+        after = out.get("vram_after_gb")
+        msg = f"VRAM flushed on {session}: {before} GB -> {after} GB" if before is not None or after is not None else f"VRAM cache & IPython traceback cleared on {session}"
+        _record_notebook_cell(
+            data_dir,
+            session,
+            cell_type="markdown",
+            source=f"**Kernel Event (`reset_vram`):** {msg}\n",
+            meta={"kind": "kernel_event", "event": "reset_vram", "drop_globals": drop_globals},
+            sync_remote=False,
+        )
+    except Exception:
+        pass
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
 
@@ -4309,6 +4744,27 @@ def tool_colab_bootstrap(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
         out["bootstrap"] = True
         out["detached"] = True
         out["forwarded_env_keys"] = forwarded
+        try:
+            pulls_summary = [{"source": str(p.get("source", "")), "dest": str(p.get("dest", ""))} for p in drive_pulls if isinstance(p, dict)]
+            summary_lines = [
+                f"### Bootstrap (`{job_id}`, detached)\n",
+                f"- **apt:** `{apt_packages}`\n" if apt_packages else "",
+                f"- **pip:** `{pip_packages}`\n" if pip_packages else "",
+                f"- **drive_pulls:** `{json.dumps(pulls_summary)}`\n" if pulls_summary else "",
+                f"- **post_commands:** `{post_commands}`\n" if post_commands else "",
+                f"- **verify_bins:** `{verify_bins}`\n" if verify_bins else "",
+                f"- **forwarded_env_keys:** `{forwarded}`\n" if forwarded else "",
+            ]
+            _record_notebook_cell(
+                data_dir,
+                session,
+                cell_type="markdown",
+                source="".join(ln for ln in summary_lines if ln),
+                meta={"kind": "bootstrap", "job_id": job_id, "detached": True},
+                sync_remote=False,
+            )
+        except Exception:
+            pass
         return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
     res_ex, runner_used = _run_remote_python(session, boot_script, env_map=env_map, timeout=120, data_dir=data_dir)
@@ -4327,6 +4783,27 @@ def tool_colab_bootstrap(data_dir: Path, args: dict[str, Any]) -> dict[str, Any]
         "forwarded_env_keys": forwarded,
         **meta,
     }
+    try:
+        pulls_summary = [{"source": str(p.get("source", "")), "dest": str(p.get("dest", ""))} for p in drive_pulls if isinstance(p, dict)]
+        summary_lines = [
+            f"### Bootstrap (sync, ok={out.get('ok')})\n",
+            f"- **apt:** `{apt_packages}`\n" if apt_packages else "",
+            f"- **pip:** `{pip_packages}`\n" if pip_packages else "",
+            f"- **drive_pulls:** `{json.dumps(pulls_summary)}`\n" if pulls_summary else "",
+            f"- **post_commands:** `{post_commands}`\n" if post_commands else "",
+            f"- **verify_bins:** `{out.get('verified_bins', verify_bins)}`\n" if (out.get("verified_bins") or verify_bins) else "",
+            f"- **forwarded_env_keys:** `{forwarded}`\n" if forwarded else "",
+        ]
+        _record_notebook_cell(
+            data_dir,
+            session,
+            cell_type="markdown",
+            source="".join(ln for ln in summary_lines if ln),
+            meta={"kind": "bootstrap", "detached": False, "ok": out.get("ok")},
+            sync_remote=True,
+        )
+    except Exception:
+        pass
     return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
 
@@ -4610,12 +5087,34 @@ def tool_colab_session_control(data_dir: Path, args: dict[str, Any]) -> dict[str
             rest_res = None
         if rest_res is not None:
             _invalidate_status_cache()
+            try:
+                _record_notebook_cell(
+                    data_dir,
+                    session,
+                    cell_type="markdown",
+                    source=f"**Kernel Event (`restart_kernel`):** Kernel restarted via REST.\n",
+                    meta={"kind": "kernel_event", "event": "restart_kernel", "transport": "rest"},
+                    sync_remote=False,
+                )
+            except Exception:
+                pass
             out = {"action": "restart_kernel", "session": session, "transport": "rest", "ok": True, "detail": rest_res}
             return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
         res = _run_colab(["restart-kernel", "-s", session], timeout=45)
         if res.returncode != 0:
             raise RuntimeError(f"restart-kernel failed: {(res.stderr or res.stdout).strip()[:240]}")
         _invalidate_status_cache()
+        try:
+            _record_notebook_cell(
+                data_dir,
+                session,
+                cell_type="markdown",
+                source=f"**Kernel Event (`restart_kernel`):** Kernel restarted via colab CLI.\n",
+                meta={"kind": "kernel_event", "event": "restart_kernel", "transport": "colab_cli"},
+                sync_remote=False,
+            )
+        except Exception:
+            pass
         out = {"action": "restart_kernel", "session": session, "transport": "colab_cli", "ok": True, "output": res.stdout.strip()}
         return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
@@ -4652,6 +5151,19 @@ def tool_colab_session_control(data_dir: Path, args: dict[str, Any]) -> dict[str
             machine_shape=str(args.get("machine_shape") or "STANDARD"),
         )
         out = {"action": "adopt_orphan", "ok": True, "session": session, "endpoint": endpoint, "record": adopted}
+        try:
+            nb_path = _init_session_notebook(
+                data_dir,
+                session,
+                endpoint=endpoint,
+                accelerator=str(args.get("accelerator") or "NONE"),
+                machine_shape=str(args.get("machine_shape") or "STANDARD"),
+                sync_remote=True,
+            )
+            out["notebook_path"] = str(nb_path)
+            out["remote_notebook_path"] = f"/content/{_safe_session_filename(session)}.ipynb"
+        except Exception:
+            pass
         return {"content": [{"type": "text", "text": json.dumps(out, indent=2)}], "structuredContent": out}
 
     if action == "refresh_tokens":

@@ -1,0 +1,21 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "restart_policy": "always",
+  "display_name": "Colab Notebook",
+  "description": "Live IPython notebook viewer and interactive runner for the Google Colab session in this conversation: inspect notebook cells, rich outputs, detached jobs, VM files, and execute Python directly on the remote kernel.",
+  "has_web_ui": true,
+  "agent_permissions": {
+    "allows_user_interactions": false
+  },
+  "ui_config": {
+    "display_name": "Colab Notebook",
+    "views": [
+      {
+        "path": "/",
+        "entrypoint": "SIDECAR_UI_ENTRYPOINT_AUX_PANE",
+        "title": "Colab Notebook"
+      }
+    ]
+  }
+}

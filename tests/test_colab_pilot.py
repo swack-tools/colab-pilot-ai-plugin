@@ -564,7 +564,7 @@ class ColabPilotTests(unittest.TestCase):
         self.assertEqual(c1, c2)
         self.assertEqual((d1 / "SHA256SUMS").read_text(), (d2 / "SHA256SUMS").read_text())
         self.assertLess((PLUGIN_DIR / "assets" / "dashboard.html").stat().st_size, 256 * 1024)
-        for zname in ("colab-pilot-1.5.1.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
+        for zname in ("colab-pilot-1.6.0.zip", "colab-pilot-claude.zip", "colab-pilot-codex.zip"):
             with zipfile.ZipFile(d1 / zname) as zf:
                 self.assertIn(".mcp.json", zf.namelist(), f".mcp.json missing in {zname}")
                 if zname == "colab-pilot-codex.zip":
@@ -1034,7 +1034,7 @@ elif cmd == "sessions":
             )
             self.assertEqual(res.returncode, 0, f"{mode}: {res.stderr}")
             by_id = {m["id"]: m for m in (json.loads(ln) for ln in res.stdout.splitlines() if ln.strip())}
-            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.5.1")
+            self.assertEqual(by_id[1]["result"]["serverInfo"]["version"], "1.6.0")
             tool_names = [t["name"] for t in by_id[2]["result"]["tools"]]
             self.assertEqual(len(tool_names), 17)
             self.assertIn("colab_dashboard", tool_names)
@@ -2106,6 +2106,624 @@ assert.equal(roDisconnected, 1);
             {},
         )
 
+
+    def test_notebook_materialization_and_secret_hygiene(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+
+        mcp = _load_module("colab_mcp_server_nb", SCRIPTS_DIR / "colab_mcp_server.py")
+        uploaded_notebooks: dict[str, dict] = {}
+        secret_token = "tok-super-secret-proxy-value"
+
+        class MockProxyHandler(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                return
+
+            def do_GET(self):
+                clean = self.path.split("?", 1)[0]
+                if clean == "/api/kernels":
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps([{"id": "k-1", "name": "python3", "execution_state": "idle"}]).encode())
+                elif clean in (
+                    "/api/contents/content/.colab_jobs/job-nb-1/status.json",
+                    "/api/contents/.colab_jobs/job-nb-1/status.json",
+                ):
+                    st_bytes = json.dumps({"job_id": "job-nb-1", "state": "completed", "exit_code": 0, "gpu_util": "88%", "vram_used": "12.1/16.0 GB"}).encode()
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"type": "file", "format": "base64", "content": base64.b64encode(st_bytes).decode()}).encode())
+                elif clean in (
+                    "/api/contents/content/.colab_jobs/job-nb-1/tail.txt",
+                    "/api/contents/.colab_jobs/job-nb-1/tail.txt",
+                ):
+                    tl_bytes = b"step 10 loss=0.123\nDONE: job finished\n"
+                    self.send_response(200)
+                    self.end_headers()
+                    self.wfile.write(json.dumps({"type": "file", "format": "base64", "content": base64.b64encode(tl_bytes).decode()}).encode())
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+
+            def do_PUT(self):
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                clean = self.path.split("?", 1)[0]
+                uploaded_notebooks[clean] = body
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(json.dumps({"ok": True, "path": body.get("path")}).encode())
+
+        import base64
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), MockProxyHandler)
+        srv_t = threading.Thread(target=srv.serve_forever, daemon=True)
+        srv_t.start()
+        proxy_url = f"http://127.0.0.1:{srv.server_port}"
+
+        sess_file = self.home_dir / ".config" / "colab-cli" / "sessions.json"
+        sess_file.parent.mkdir(parents=True, exist_ok=True)
+
+        fake_colab = self.tmp_path / "nb_colab"
+        fake_colab.write_text(
+            f"""#!/usr/bin/env python3
+import json, pathlib, sys
+args = sys.argv[1:]
+cmd = args[0] if args else ""
+sf = pathlib.Path({str(sess_file)!r})
+if cmd == "new":
+    data = json.loads(sf.read_text()) if sf.exists() else {{}}
+    data["nb-vm"] = {{
+        "name": "nb-vm",
+        "endpoint": "ep-nb-1",
+        "url": {proxy_url!r},
+        "token": {secret_token!r},
+        "token_expires_at": "2099-01-01T00:00:00+00:00",
+        "accelerator": "L4",
+        "machine_shape": "STANDARD",
+        "kernel_id": "k-1",
+    }}
+    sf.write_text(json.dumps(data))
+    print("[colab] Session READY.")
+elif cmd == "sessions":
+    print("[nb-vm] ep-nb-1 | Hardware: L4 | Shape: STANDARD | Variant: GPU")
+elif cmd == "usage":
+    print("Current balance: 5000.00 compute units\\nUsage rate: 1.98/hr\\nActive assignments: 1")
+elif cmd == "exec":
+    code = sys.stdin.read()
+    if "PROBE_JSON:" in code:
+        print('PROBE_JSON:{{"cpu_count": 12, "gpu_name": "NVIDIA L4", "vram_gb": 22.5, "bf16_supported": true, "sys_ram_gb": 53.0, "hevc_nvenc": true}}')
+    elif "DETACHED_PID:" in code:
+        print("DETACHED_PID:4242")
+    elif "VRAM_RESET:" in code:
+        print('VRAM_RESET:{{"cleared": true, "vram_before_gb": 4.2, "vram_after_gb": 0.1}}')
+    elif "BOOTSTRAP_JSON:" in code:
+        print('BOOTSTRAP_JSON:{{"ok": true, "verified_bins": {{"rclone": true}}, "missing_bins": []}}')
+    elif "EXEC_META_JSON:" in code:
+        if "boom" in code:
+            print("EXEC_META_JSON:" + json.dumps({{"exit_code": 2, "killed_pids": [], "cleaned_files": [], "stdout": "", "stderr": "boom failed\\n"}}))
+        else:
+            print("EXEC_META_JSON:" + json.dumps({{"exit_code": 0, "killed_pids": [], "cleaned_files": [], "stdout": "hello from vm\\n", "stderr": ""}}))
+elif cmd == "ssh":
+    print("EXEC_META_JSON:" + json.dumps({{"exit_code": 0, "killed_pids": [], "cleaned_files": [], "stdout": "ssh bash ok\\n", "stderr": ""}}))
+""",
+            encoding="utf-8",
+        )
+        fake_colab.chmod(0o755)
+
+        rclone_conf = self.home_dir / ".config" / "rclone" / "rclone.conf"
+        rclone_conf.parent.mkdir(parents=True, exist_ok=True)
+        rclone_conf.write_text("[gdrive_root]\ntype = drive\ntoken = super_secret_rclone_token\n", encoding="utf-8")
+
+        old_env = {k: os.environ.get(k) for k in ("HOME", "COLAB_BIN", "SECRET_FWD")}
+        os.environ["HOME"] = str(self.home_dir)
+        os.environ["COLAB_BIN"] = str(fake_colab)
+        os.environ["SECRET_FWD"] = "super_secret_forwarded_env_val"
+        try:
+            alloc_res = mcp.tool_colab_allocate_cascade(
+                self.data_dir,
+                {"session": "nb-vm", "tiers": ["L4"], "require_bf16": True, "keep_warm_minutes": 0},
+            )
+            alloc_sc = alloc_res["structuredContent"]
+            nb_path = Path(alloc_sc["notebook_path"])
+            self.assertTrue(nb_path.is_file())
+            self.assertEqual(alloc_sc["remote_notebook_path"], "/content/nb-vm.ipynb")
+            self.assertIn("/api/contents/content/nb-vm.ipynb", uploaded_notebooks)
+
+            # Python exec + secret env key hygiene
+            mcp.tool_colab_exec(
+                self.data_dir,
+                {"session": "nb-vm", "python_code": "print('hi')", "env": {"SECRET_KEY": "supersecret_exec_val"}},
+            )
+            # Bash failing exec
+            mcp.tool_colab_exec(
+                self.data_dir,
+                {"session": "nb-vm", "command": "echo boom && exit 2", "runner": "kernel"},
+            )
+            # Detached launch + poll upsert
+            mcp.tool_colab_launch_detached(
+                self.data_dir,
+                {
+                    "session": "nb-vm",
+                    "inline_script": "print('training...')",
+                    "job_id": "job-nb-1",
+                    "env": {"API_SECRET": "supersecret_detached_val"},
+                },
+            )
+            mcp.tool_colab_poll_job(self.data_dir, {"job_id": "job-nb-1", "session": "nb-vm"})
+            # Sync bootstrap + reset_vram
+            mcp.tool_colab_bootstrap(
+                self.data_dir,
+                {
+                    "session": "nb-vm",
+                    "apt_packages": ["rclone"],
+                    "forward_env_keys": ["SECRET_FWD"],
+                    "verify_bins": ["rclone"],
+                    "detached": False,
+                },
+            )
+            mcp.tool_colab_reset_vram(self.data_dir, {"session": "nb-vm", "drop_globals": ["tmp_tensor"]})
+
+            nb_raw = nb_path.read_text(encoding="utf-8")
+            nb = json.loads(nb_raw)
+            self.assertEqual(nb["nbformat"], 4)
+            self.assertEqual(nb["nbformat_minor"], 5)
+            self.assertEqual(nb["metadata"]["kernelspec"]["name"], "python3")
+            self.assertGreaterEqual(len(nb["cells"]), 7)
+            self.assertNotIn("EXEC_META_JSON", nb_raw)
+            for forbidden in (
+                secret_token,
+                "supersecret_exec_val",
+                "supersecret_detached_val",
+                "super_secret_rclone_token",
+                "super_secret_forwarded_env_val",
+            ):
+                self.assertNotIn(forbidden, nb_raw)
+
+            # Verify detached cell was upserted in place (only one cell with job_id=job-nb-1)
+            job_cells = [
+                c for c in nb["cells"] if (c.get("metadata", {}).get("colab_pilot", {}) or {}).get("job_id") == "job-nb-1"
+            ]
+            self.assertEqual(len(job_cells), 1)
+            self.assertEqual(job_cells[0]["metadata"]["colab_pilot"]["state"], "completed")
+            self.assertIn("DONE: job finished", "".join(job_cells[0]["outputs"][0]["text"]))
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            for k, v in old_env.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+
+    def test_sidecar_store_and_mock_ws_execution(self) -> None:
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+
+        store_uri = (PLUGIN_DIR / "sidecars" / "colab_notebook" / "notebook_store.mjs").as_uri()
+        app_data = self.tmp_path / "app_data"
+        conv_tr = app_data / "brain" / "11111111-2222-3333-4444-555555555555" / ".system_generated" / "logs" / "transcript.jsonl"
+        conv_tr.parent.mkdir(parents=True, exist_ok=True)
+        conv_tr.write_text(
+            json.dumps(
+                {
+                    "tool_calls": [
+                        {
+                            "name": "call_mcp_tool",
+                            "args": {
+                                "ServerName": "colab-pilot_pilot",
+                                "ToolName": "colab_exec",
+                                "Arguments": json.dumps({"session": "tr-vm", "python_code": "print(1)"}),
+                            },
+                        }
+                    ]
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+        node_script = f"""
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import {{
+  resolvePaths,
+  resolveSessions,
+  buildNotebook,
+  fetchRuntimeTelemetry,
+  listRemoteContents,
+  startKernelExecution,
+  getRawSessionMeta,
+}} from {store_uri!r};
+
+const tmpRoot = {str(self.tmp_path)!r};
+const pluginDataDir = path.join(tmpRoot, 'sidecar_plugin_data');
+const colabCliDir = path.join(tmpRoot, 'sidecar_cli');
+const appData = {str(app_data)!r};
+fs.mkdirSync(path.join(pluginDataDir, 'notebooks'), {{ recursive: true }});
+fs.mkdirSync(path.join(colabCliDir, 'history'), {{ recursive: true }});
+
+const PROXY_TOKEN = 'secret-proxy-tok-xyz';
+
+// Mock Jupyter HTTP + RFC 6455 WebSocket server
+function makeWsFrame(text) {{
+  const payload = Buffer.from(text, 'utf-8');
+  const len = payload.length;
+  if (len < 126) {{
+    return Buffer.concat([Buffer.from([0x81, len]), payload]);
+  }}
+  const hdr = Buffer.alloc(4);
+  hdr[0] = 0x81;
+  hdr[1] = 126;
+  hdr.writeUInt16BE(len, 2);
+  return Buffer.concat([hdr, payload]);
+}}
+
+function parseClientFrames(buf, onText, onClose) {{
+  let off = 0;
+  while (off + 2 <= buf.length) {{
+    const opcode = buf[off] & 0x0f;
+    const b1 = buf[off + 1];
+    const masked = (b1 & 0x80) !== 0;
+    let plen = b1 & 0x7f;
+    let pos = off + 2;
+    if (plen === 126) {{
+      if (pos + 2 > buf.length) break;
+      plen = buf.readUInt16BE(pos);
+      pos += 2;
+    }}
+    const maskKey = masked ? buf.subarray(pos, pos + 4) : null;
+    if (masked) pos += 4;
+    if (pos + plen > buf.length) break;
+    const data = Buffer.from(buf.subarray(pos, pos + plen));
+    if (masked) {{
+      for (let i = 0; i < data.length; i++) data[i] ^= maskKey[i % 4];
+    }}
+    if (opcode === 0x01) {{
+      onText(data.toString('utf-8'));
+    }} else if (opcode === 0x08 && onClose) {{
+      onClose();
+    }}
+    off = pos + plen;
+  }}
+  return buf.subarray(off);
+}}
+
+const srv = http.createServer((req, res) => {{
+  const u = new URL(req.url, 'http://127.0.0.1');
+  if (u.pathname === '/api/colab/resources') {{
+    res.writeHead(200, {{ 'Content-Type': 'application/json' }});
+    res.end(")]}}'\\n" + JSON.stringify({{
+      memory: {{ totalBytes: 16 * 1024 ** 3, freeBytes: 8 * 1024 ** 3 }},
+      gpus: [{{ name: 'T4', gpuUtilization: 0.42, memoryUsedBytes: 4 * 1024 ** 3, memoryTotalBytes: 16 * 1024 ** 3 }}],
+      disks: [{{ filesystem: {{ label: 'kernel', totalBytes: 100 * 1024 ** 3, usedBytes: 25 * 1024 ** 3 }} }}],
+    }}));
+    return;
+  }}
+  if (u.pathname === '/api/kernels') {{
+    res.writeHead(200, {{ 'Content-Type': 'application/json' }});
+    res.end(JSON.stringify([{{ id: 'kern-1', name: 'python3', execution_state: 'idle', connections: 1 }}]));
+    return;
+  }}
+  if (u.pathname === '/api/contents/content' && req.method === 'GET') {{
+    res.writeHead(200, {{ 'Content-Type': 'application/json' }});
+    res.end(JSON.stringify({{
+      name: 'content',
+      path: 'content',
+      type: 'directory',
+      content: [
+        {{ name: 'demo.ipynb', path: 'content/demo.ipynb', type: 'notebook', size: 512 }},
+        {{ name: 'train.log', path: 'content/train.log', type: 'file', size: 120 }},
+      ],
+    }}));
+    return;
+  }}
+  if (u.pathname.startsWith('/api/contents/content/') && req.method === 'PUT') {{
+    res.writeHead(200, {{ 'Content-Type': 'application/json' }});
+    res.end(JSON.stringify({{ ok: true }}));
+    return;
+  }}
+  res.writeHead(404);
+  res.end('not found');
+}});
+
+const wsSockets = new Set();
+srv.on('upgrade', (req, socket) => {{
+  wsSockets.add(socket);
+  socket.on('close', () => wsSockets.delete(socket));
+  const key = req.headers['sec-websocket-key'];
+  const accept = crypto.createHash('sha1').update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64');
+  socket.write(
+    'HTTP/1.1 101 Switching Protocols\\r\\n' +
+    'Upgrade: websocket\\r\\n' +
+    'Connection: Upgrade\\r\\n' +
+    `Sec-WebSocket-Accept: ${{accept}}\\r\\n\\r\\n`
+  );
+  let pending = Buffer.alloc(0);
+  socket.on('data', (chunk) => {{
+    pending = parseClientFrames(Buffer.concat([pending, chunk]), (text) => {{
+      const msg = JSON.parse(text);
+      if (msg.header?.msg_type === 'execute_request') {{
+        const pid = msg.header.msg_id;
+        socket.write(makeWsFrame(JSON.stringify({{
+          msg_type: 'stream',
+          parent_header: {{ msg_id: pid }},
+          content: {{ name: 'stdout', text: 'hello plot\\n' }},
+        }})));
+        socket.write(makeWsFrame(JSON.stringify({{
+          msg_type: 'display_data',
+          parent_header: {{ msg_id: pid }},
+          content: {{ data: {{ 'image/png': 'iVBORw0KGgo=' }}, metadata: {{}} }},
+        }})));
+        socket.write(makeWsFrame(JSON.stringify({{
+          msg_type: 'execute_result',
+          parent_header: {{ msg_id: pid }},
+          content: {{ execution_count: 7, data: {{ 'text/plain': '42' }}, metadata: {{}} }},
+        }})));
+        socket.write(makeWsFrame(JSON.stringify({{
+          msg_type: 'status',
+          parent_header: {{ msg_id: pid }},
+          content: {{ execution_state: 'idle' }},
+        }})));
+        socket.write(makeWsFrame(JSON.stringify({{
+          msg_type: 'execute_reply',
+          parent_header: {{ msg_id: pid }},
+          content: {{ status: 'ok', execution_count: 7 }},
+        }})));
+      }}
+    }}, () => {{
+      try {{
+        socket.write(Buffer.from([0x88, 0x00]));
+        socket.end();
+      }} catch {{
+        // ignore
+      }}
+    }});
+  }});
+}});
+
+await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+const port = srv.address().port;
+const proxyUrl = `http://127.0.0.1:${{port}}`;
+
+fs.writeFileSync(path.join(colabCliDir, 'sessions.json'), JSON.stringify({{
+  'conv-vm': {{ name: 'conv-vm', endpoint: 'ep-c', url: proxyUrl, token: PROXY_TOKEN, accelerator: 'T4', machine_shape: 'STANDARD', kernel_id: 'kern-1' }},
+  'ws-vm': {{ name: 'ws-vm', endpoint: 'ep-w', url: proxyUrl, token: PROXY_TOKEN, accelerator: 'A100', machine_shape: 'HIGH_RAM' }},
+  'tr-vm': {{ name: 'tr-vm', endpoint: 'ep-t', url: proxyUrl, token: PROXY_TOKEN, accelerator: 'L4', machine_shape: 'STANDARD' }},
+}}));
+
+fs.writeFileSync(path.join(pluginDataDir, 'conversation_sessions.json'), JSON.stringify({{
+  conversations: {{ 'conv-1234-5678': {{ sessions: {{ 'conv-vm': Date.now() / 1000 }}, prefixes: {{}} }} }},
+  workspaces: {{ '/tmp/ws_proj': {{ sessions: {{ 'ws-vm': Date.now() / 1000 }}, prefixes: {{}} }} }},
+}}));
+
+// Legacy history with KA_CPU probe and EXEC_META_JSON wrapper
+fs.writeFileSync(path.join(colabCliDir, 'history', 'conv-vm.jsonl'), [
+  JSON.stringify({{ timestamp: '2026-12-02T10:00:00Z', event_type: 'session_created', endpoint: 'ep-c', accelerator: 'T4', machine_shape: 'STANDARD' }}),
+  JSON.stringify({{ timestamp: '2026-12-02T10:00:05Z', event_type: 'execution', code: "import os\\nopen('/proc/stat')\\nprint('KA_CPU:{{}}')", outputs: [{{ output_type: 'stream', text: 'KA_CPU:{{"cpu_pct": 5.0}}\\n' }}] }}),
+  JSON.stringify({{ timestamp: '2026-12-02T10:00:10Z', event_type: 'execution', code: "cmd = ''\\npy_code = 'print(123)'\\nwork_cwd = ''\\nprint('EXEC_META_JSON:' + json.dumps({{}}))", outputs: [{{ output_type: 'stream', text: 'EXEC_META_JSON:{{"exit_code": 0, "stdout": "123\\\\n", "stderr": ""}}\\n' }}] }}),
+].join('\\n') + '\\n');
+
+const paths = {{ appData, pluginDataDir, colabCliDir }};
+const resConv = resolveSessions(paths, 'conv-1234-5678', ['/tmp/ws_proj']);
+assert.equal(resConv.defaultSession, 'conv-vm');
+assert.equal(resConv.workspaceSessions[0].name, 'ws-vm');
+assert.ok(!JSON.stringify(resConv).includes(PROXY_TOKEN));
+
+const resTr = resolveSessions(paths, '11111111-2222-3333-4444-555555555555', []);
+assert.equal(resTr.defaultSession, 'tr-vm');
+
+const nbHidden = buildNotebook(paths, 'conv-vm', {{ showInternal: false }});
+assert.equal(nbHidden.internalCount, 1);
+assert.ok(nbHidden.cells.some((c) => c.source.includes('print(123)')));
+assert.ok(!nbHidden.cells.some((c) => c.source.includes('KA_CPU:')));
+
+const nbAll = buildNotebook(paths, 'conv-vm', {{ showInternal: true }});
+assert.ok(nbAll.cells.some((c) => c.source.includes('KA_CPU:')));
+
+const meta = getRawSessionMeta(paths, 'conv-vm');
+const telem = await fetchRuntimeTelemetry(meta, {{ force: true }});
+assert.equal(telem.reachable, true);
+assert.equal(telem.telemetry.gpu_util_pct, 42);
+assert.equal(telem.kernel.state, 'idle');
+
+const dir = await listRemoteContents(meta, '/content');
+assert.equal(dir.type, 'directory');
+assert.equal(dir.entries[0].name, 'demo.ipynb');
+
+if (typeof globalThis.WebSocket === 'function') {{
+  const {{ donePromise }} = await startKernelExecution(paths, 'conv-vm', 'print("hello plot")\\n42');
+  const rec = await donePromise;
+  assert.equal(rec.status, 'completed');
+  assert.equal(rec.executionCount, 7);
+  assert.equal(rec.outputs.length, 3);
+  assert.equal(rec.outputs[1].data['image/png'], 'iVBORw0KGgo=');
+
+  const savedNb = JSON.parse(fs.readFileSync(path.join(pluginDataDir, 'notebooks', 'conv-vm.ipynb'), 'utf-8'));
+  assert.equal(savedNb.nbformat, 4);
+  assert.ok(savedNb.cells.some((c) => c.execution_count === 7 && c.outputs.length === 3));
+  assert.ok(!JSON.stringify(savedNb).includes(PROXY_TOKEN));
+}}
+
+for (const s of wsSockets) s.destroy();
+srv.closeAllConnections?.();
+srv.close();
+console.log('SIDECAR_STORE_OK');
+"""
+        res = subprocess.run(
+            ["node", "--input-type=module", "-e", node_script],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr or res.stdout)
+        self.assertIn("SIDECAR_STORE_OK", res.stdout)
+
+    def test_sidecar_http_server_routes_and_auth(self) -> None:
+        import shutil
+        if not shutil.which("node"):
+            self.skipTest("node not installed")
+        loader = Path.home() / ".gemini" / "antigravity" / "lib" / "node_modules" / "sidecar_sdk" / "register_loader.js"
+        if not loader.is_file():
+            self.skipTest("Antigravity sidecar_sdk not installed")
+
+        import urllib.error
+        import urllib.request
+
+        cli_dir = self.tmp_path / "srv_cli"
+        data_dir = self.tmp_path / "srv_data"
+        (cli_dir / "history").mkdir(parents=True, exist_ok=True)
+        (data_dir / "notebooks").mkdir(parents=True, exist_ok=True)
+        secret_tok = "tok-never-leak-to-browser"
+        (cli_dir / "sessions.json").write_text(
+            json.dumps(
+                {
+                    "srv-vm": {
+                        "name": "srv-vm",
+                        "endpoint": "ep-srv",
+                        "url": "http://127.0.0.1:9",
+                        "token": secret_tok,
+                        "accelerator": "T4",
+                        "machine_shape": "STANDARD",
+                    }
+                }
+            ),
+            encoding="utf-8",
+        )
+        (data_dir / "conversation_sessions.json").write_text(
+            json.dumps({"conversations": {"conv-http-1": {"sessions": {"srv-vm": time.time()}, "prefixes": {}}}}),
+            encoding="utf-8",
+        )
+
+        env = dict(self.env)
+        env["ANTIGRAVITY_LS_ADDRESS"] = "127.0.0.1:0"
+        env["ANTIGRAVITY_CSRF_TOKEN"] = "test-csrf"
+        env["ANTIGRAVITY_SIDECAR_WEB_PORT"] = "0"
+        env["ANTIGRAVITY_SIDECAR_UI_TOKEN"] = "ui-secret-token"
+        env["ANTIGRAVITY_CONVERSATION_ID"] = "conv-http-1"
+        env["COLAB_PILOT_DATA_DIR"] = str(data_dir)
+        env["COLAB_CLI_DIR"] = str(cli_dir)
+
+        proc = subprocess.Popen(
+            ["node", "--import", str(loader), str(PLUGIN_DIR / "sidecars" / "colab_notebook" / "main.mjs")],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            env=env,
+        )
+        try:
+            import select
+
+            port = None
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline and proc.stdout:
+                ready, _, _ = select.select([proc.stdout], [], [], 0.2)
+                if not ready:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                ln = proc.stdout.readline()
+                if not ln:
+                    if proc.poll() is not None:
+                        break
+                    continue
+                if "listening on 127.0.0.1:" in ln:
+                    port = int(ln.rsplit(":", 1)[1].strip())
+                    break
+            if port is None:
+                proc.terminate()
+                try:
+                    _out, err = proc.communicate(timeout=3)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    _out, err = proc.communicate()
+                self.fail(f"Sidecar server did not start; stderr={err}")
+            base = f"http://127.0.0.1:{port}"
+
+            for route in ("/", "/styles.css", "/app.js"):
+                with urllib.request.urlopen(base + route, timeout=5) as r:
+                    self.assertEqual(r.status, 200)
+                    self.assertTrue(len(r.read()) > 100)
+
+            with urllib.request.urlopen(base + "/api/state", timeout=5) as r:
+                body = r.read().decode("utf-8")
+                self.assertNotIn(secret_tok, body)
+                st1 = json.loads(body)
+                self.assertEqual(st1["session"], "srv-vm")
+                etag = st1["etag"]
+
+            with urllib.request.urlopen(base + f"/api/state?etag={etag}", timeout=5) as r:
+                st2 = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(st2.get("unchanged"))
+
+            with urllib.request.urlopen(base + "/api/notebook/export?session=srv-vm", timeout=5) as r:
+                nb_exp = json.loads(r.read().decode("utf-8"))
+                self.assertEqual(nb_exp["nbformat"], 4)
+
+            # POST without token -> 401
+            req_no_tok = urllib.request.Request(
+                base + "/api/notebook/cell",
+                data=json.dumps({"session": "srv-vm", "action": "add", "cellType": "code", "source": "x = 1"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req_no_tok, timeout=5)
+            self.assertEqual(ctx.exception.code, 401)
+
+            # POST with X-Sidecar-Token -> 200
+            req_ok = urllib.request.Request(
+                base + "/api/notebook/cell",
+                data=json.dumps({"session": "srv-vm", "action": "add", "cellType": "code", "source": "x = 1"}).encode(),
+                headers={"Content-Type": "application/json", "X-Sidecar-Token": "ui-secret-token"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok, timeout=5) as r:
+                res_cell = json.loads(r.read().decode("utf-8"))
+                self.assertTrue(res_cell.get("ok"))
+                self.assertEqual(res_cell.get("cellCount"), 1)
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            if proc.stdout:
+                proc.stdout.close()
+            if proc.stderr:
+                proc.stderr.close()
+
+    def test_package_release_sidecar_rules(self) -> None:
+        import tarfile
+        import zipfile
+
+        pkg_mod = _load_module("package_release", ROOT / "scripts" / "package_release.py")
+        out_dir = self.tmp_path / "dist"
+        pkg_mod.build_release(out_dir)
+
+        ver = json.loads((PLUGIN_DIR / ".antigravity-plugin" / "plugin.json").read_text(encoding="utf-8"))["version"]
+        agy_zip = out_dir / f"colab-pilot-{ver}.zip"
+        agy_tgz = out_dir / f"colab-pilot-{ver}.tar.gz"
+        claude_zip = out_dir / "colab-pilot-claude.zip"
+        codex_zip = out_dir / "colab-pilot-codex.zip"
+
+        with zipfile.ZipFile(agy_zip) as zf:
+            names = set(zf.namelist())
+            self.assertIn("sidecars/colab_notebook/sidecar.json", names)
+            self.assertIn("sidecars/colab_notebook/main.mjs", names)
+
+        with tarfile.open(agy_tgz, "r:gz") as tf:
+            names = set(tf.getnames())
+            self.assertIn("colab-pilot/sidecars/colab_notebook/sidecar.json", names)
+
+        for other_zip in (claude_zip, codex_zip):
+            with zipfile.ZipFile(other_zip) as zf:
+                self.assertFalse(any(n.startswith("sidecars/") for n in zf.namelist()), f"Unexpected sidecars in {other_zip.name}")
 
 if __name__ == "__main__":
     unittest.main()
